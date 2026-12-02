@@ -1,7 +1,7 @@
 {
-  "head": "29ab5b92b94322dbd6e28e7d39af5068b89a23dc",
+  "head": "2510b6347c09f4ee93790427deb6aeadf22566c8",
   "project": "OLMo-core",
-  "rationale": "本轮增量（704625ad9..29ab5b92b，仅提交 #957 \"Normalize TransformerTrainModule loss by the global loss-token count\"）只改动三个文件：train/train_module/transformer/train_module.py 在 train_batch 中插入 13 行——batch_num_tokens_for_loss 先在数据并行进程组内 all-reduce（SUM）再除以 DP world size 并 clamp_min(1)，使训练目标从「各 rank token 均值的平均」变为「全局 token 均值」（CP/TP rank 看到相同 labels 不参与求和、仍由 LMHead 处理；单进程或无 dp_config 时保持本地计数），并新增测试文件 src/test/train/train_module/transformer/train_module_test.py（parametrize FSDP/DDP × 微批划分，run_distributed_test 拉起 CPU gloo 双/四 rank，用单进程 F.cross_entropy 参照验证梯度与 CE 恰为全局 token 均值），CHANGELOG.md 在 Unreleased 的 Fixed 段顶部插入 1 行。据此决策：u6-l2 是本轮核心受影响讲义——其 4.3 节把 N 讲成「本 batch 的有效 token 数」需改写为全局计数语义，且 L451 之后所有行号锚点整体 +13，标记 update 并扩展主题/学习目标/实践任务、把新测试文件加入 source_files；u5-l2（L595-L602→L608-L615）、u5-l3（L502 起十余处锚点）、u7-l1（L636-L655、L683-L696 等锚点，且 DP 梯度平均正是全局计数归一化成立的前提，主题与目标补充这一配合关系并将 train_module.py 列入引用）、u8-l1（L539-L581 eval_batch 锚点）四处仅因 train_module.py 行号偏移需刷新锚点，标记 update；u1-l1 因 CHANGELOG 行号 +1（Unreleased 段 L8-L45、v3.0.0 链接移至 L49）标记 update；u5-l1 在该文件的唯一锚点 L235-L242 位于插入点之前且内容不涉及损失归一化，u3 系列虽提及 loss_div_factor 但 lm_head.py、moe/loss.py、model.py 均未变（loss_div_factor 的下游机制不受影响），其余已生成讲义引用的源码完全未动，全部 keep；未生成讲义保持 new，其中 u10-l6 补充新增的 train_module_test.py 作为 parametrize + run_distributed_test 约定的最新范例。另注：提交说明明确 TransformerPipelineTrainModule.train_batch 仍用本地计数（留作后续 follow-up），u7-l2 引用的流水线代码未变，维持 keep。",
+  "rationale": "本轮增量（29ab5b92b..2510b6347）含三个提交：#934 [Multimodal 5/7] 重构 data/multimodal/ 约 5.4k 行——mixture_data_loader.py 重写为 epoch 感知、可断点续训的混合加载（get(index, epoch)、MultimodalMixtureConfig/MultimodalSourceConfig、loader 状态恢复），新增 document_layout.py（与 qwen3 布局按源选择）、sft_common.py 的 truncate_example/truncate_for_format、fs_cache.py、rng.py、mixtures/image_only_v9.py、multi_image_datasets.py 和全新 stage-2 配方 scripts/train/Molmo2-Stage2.py，Molmo2-Stage1.py 新增 --model_size=0.6b|1.7b，vision 侧新增 MultimodalLMConfig.molmo2_0_6B()/molmo2_1_7B() 工厂（multimodal.py L232/L258）与 molmo2_tokens.py（Molmo2TokenIds、prepare_molmo2_tokenizer）；#973 让 nn/parallel/distributed.py 的梯度钩子只持 DDP wrapper 弱引用，使 destroy_process_group 能在解释器退出前完成，修复 CPU Gloo shutdown abort；#967 在 nn/ddp/model.py 新增 _cast_to_fwd_bwd_precision()，init_weights/apply_dp/eval_only 保留 KDA 的 A_log/dt_bias 于 FP32，moe_optimizer.py 的 OLMoDDPOptimizer 允许混合 BF16/FP32 参数、扁平回写缓冲按 (process_group, dtype) 分组，hf/checkpoint.py 导出时即使请求 BF16 也保留 KDA 衰减参数 FP32，ddp_train_module.py 仅改 L2960 处注释。已生成讲义的决策：u1-l1 update——CHANGELOG 在 Unreleased 内新增 6 行（L12-L14 三条 Added、L40-L42 三条 Fixed），锚点整体偏移：Unreleased 段 L8-L45→L8-L51、v3.0.0 链接 L49→L55、nanochat/muP/CompletedP 条目 L28-L33→L31-L36、原 Fixed 顶部的 train_batch 修复 L37→L43（其上新增 3 条修复，讲义例证应改引 Gloo/KDA 相关新条目）；u1-l2 update——main.yml L28-L31 timeout 15→25 净增 2 行，其后锚点 L46-L53→L48-L55、L86→L88、L179→L181；u5-l3 update——moe_optimizer.py 六处 hunk（旧 L623-L920）使讲义全部行号锚点下移约 18-26 行（def step L1262→L1244、latest_grad_norm L1283→L1265、get_step_factor L2092→L2066、滚动窗口 property L1021-L1044→约 L1003 起、_maybe_debug_nan_inf_grad_norm L1189→L1171、_assert_finite_async 调用 L1128-L1129→L1110-L1111），且其 fp32 主权重叙事需补上「允许混合 BF16/FP32 参数、KDA 衰减参数保 FP32」这一语义变化，moe_optimizer.py 补入 source_files；u7-l1 keep——ddp_train_module.py 锚点 L244-L279 位于唯一改动（L2960 注释）之前，MultiGroupDDP 桶累加语义未变（weakref 只改钩子持有方式）；u5-l1/u6-l2/u6-l4 keep——对 moe_optimizer.py 的提及位于未改动区域（OLMoDDPOptimizerConfig L120）且无行号锚点，ddp_train_module.py 引用分别为无锚点 permalink 与 L1150，均在改动点之前；其余已生成讲义（u1-l3/u1-l4/u2/u3/u4/u5-l2/u6-l1/u6-l3/u7-l2/u7-l3/u8/u9-l1）引用的源码本轮零改动，全部 keep。未生成讲义保持 new 并按新代码重划范围：u10-l3 增补 molmo2_tokens.py 与 molmo2_0_6B/1_7B 尺寸工厂；u10-l4 聚焦逐实例数据路径（message_sequence/sequence_builder、document/qwen3 布局、sft_common 截断、packing 契约、collator 的 <im_patch> 保护），把混合加载与配方移出；u10-l5 增补 nn/hf/checkpoint.py 的 KDA FP32 导出策略；u10-l6 以 model_test.py（FP32 KDA 回归）与 distributed_test.py（weakref 释放回归）为最新测试范例；另因两个 OLMoDDP 提交落在全库尚无讲义覆盖的 MoE-v2 融合路径上，新增 u10-l9 专讲 OLMoDDPModel 精度策略、MultiGroupDDP 梯度钩子与进程组生命周期（依赖 u5-l3/u7-l1/u10-l1）；因 #934 体量巨大（+5.4k 源码行），新增 u10-l10 专讲 epoch 感知混合加载与 Molmo2 stage-1/stage-2 配方（依赖 u10-l3/u10-l4/u9-l2）。u9-l2/u9-l3/u10-l1/u10-l2/u10-l7/u10-l8 领域零改动，保持 new 原样。",
   "units": [
     {
       "id": "u1",
@@ -29,7 +29,7 @@
             "AGENTS.md"
           ],
           "title": "OLMo-core 是什么：项目定位与全景图",
-          "topic": "介绍 OLMo-core 的定位：AI2 的 OLMo 系列模型训练库，覆盖 Transformer 组件、分布式训练、数据加载与评测；梳理它与 OLMo 模型发布、Docker 镜像、官方训练脚本之间的关系。"
+          "topic": "介绍 OLMo-core 的定位：AI2 的 OLMo 系列模型训练库，覆盖 Transformer 组件、分布式训练、数据加载与评测；梳理它与 OLMo 模型发布、Docker 镜像、官方训练脚本之间的关系，并用 CHANGELOG 的 Unreleased 段观察项目最新动态。"
         },
         {
           "action": "keep",
@@ -513,7 +513,7 @@
           "topic": "讲解 optim/ 包：OptimConfig 基类（含 mup/completedp 可选字段，深入实现见 u10-l7/u10-l8）、AdamWConfig/LionConfig/MuonConfig 等实现，以及 OptimGroupOverride 如何对特定参数组覆盖超参。"
         },
         {
-          "action": "update",
+          "action": "keep",
           "depends_on": [
             "u5-l1"
           ],
@@ -548,23 +548,26 @@
           "learning_goals": [
             "理解 loss spike 检测触发的跳步逻辑",
             "掌握梯度裁剪在优化器层的实现位置",
-            "用 grad_debug 工具检查异常梯度"
+            "用 grad_debug 工具检查异常梯度",
+            "了解 #967 后 OLMoDDPOptimizer 允许混合 BF16/FP32 参数、扁平回写缓冲按 (进程组, dtype) 分组（KDA 衰减参数 A_log/dt_bias 保持 FP32，机制详见 u10-l9）"
           ],
           "level": "advanced",
           "minimal_modules": [
             "SkipStepOptimizer",
             "梯度裁剪",
-            "grad_debug"
+            "grad_debug",
+            "OLMoDDPOptimizer 混合精度同步"
           ],
           "order": 3,
           "practice_task": "用一个小模型构造一次人为的 loss spike（注入异常梯度），观察 SkipStepOptimizer 是否触发跳步，并打印其内部计数状态。",
           "source_files": [
             "src/olmo_core/optim/skip_step_optimizer.py",
             "src/olmo_core/optim/grad_debug.py",
-            "src/olmo_core/optim/adamw.py"
+            "src/olmo_core/optim/adamw.py",
+            "src/olmo_core/optim/moe_optimizer.py"
           ],
           "title": "SkipStepOptimizer：loss spike 检测与梯度裁剪",
-          "topic": "讲解 SkipStepOptimizer 包装器：梯度裁剪、loss spike 检测与跳步策略，以及 grad_debug.py 的梯度诊断工具。"
+          "topic": "讲解 SkipStepOptimizer 包装器：梯度裁剪、loss spike 检测与跳步策略，以及 grad_debug.py 的梯度诊断工具；并补充 #967 后 OLMoDDPOptimizer 的混合精度同步改造——允许混合 BF16/FP32 参数、扁平回写缓冲按 (process_group, dtype) 分组，fp32 主参数/动量/step 的 checkpoint 布局不变。"
         }
       ],
       "level": "intermediate",
@@ -604,7 +607,7 @@
           "topic": "精读 train/trainer.py 的 Trainer 类与 TrainerConfig：训练主循环、step 管理、指标收集与归约、Duration（按 step/token/epoch 停训）语义。"
         },
         {
-          "action": "update",
+          "action": "keep",
           "depends_on": [
             "u6-l1"
           ],
@@ -633,7 +636,7 @@
             "src/test/train/train_module/transformer/train_module_test.py"
           ],
           "title": "TransformerTrainModule：前向、反向与并行设置的汇聚点",
-          "topic": "讲解 train/train_module/ 的 TrainModule 抽象与 TransformerTrainModule：它包装模型、优化器与并行策略（DP/TP/PP/CP/EP 配置都存放在此），并实现 forward/backward 逻辑；结合本轮 #957 修复精读 train_batch 的损失归一化——batch_num_tokens_for_loss 先在 DP 进程组内 all-reduce 再除以 DP world size，使目标函数从「各 rank token 均值的平均」变为「全局 token 均值」（CP/TP rank 看到相同 labels 不参与求和、仍由 LMHead 处理；单进程或无 dp_config 时保持本地计数）。"
+          "topic": "讲解 train/train_module/ 的 TrainModule 抽象与 TransformerTrainModule：它包装模型、优化器与并行策略（DP/TP/PP/CP/EP 配置都存放在此），并实现 forward/backward 逻辑；结合 #957 修复精读 train_batch 的损失归一化——batch_num_tokens_for_loss 先在 DP 进程组内 all-reduce 再除以 DP world size，使目标函数从「各 rank token 均值的平均」变为「全局 token 均值」（CP/TP rank 看到相同 labels 不参与求和、仍由 LMHead 处理；单进程或无 dp_config 时保持本地计数）。"
         },
         {
           "action": "keep",
@@ -703,7 +706,7 @@
       "id": "u7",
       "lectures": [
         {
-          "action": "update",
+          "action": "keep",
           "depends_on": [
             "u6-l2"
           ],
@@ -730,7 +733,7 @@
             "src/olmo_core/train/train_module/transformer/train_module.py"
           ],
           "title": "数据并行：DDP、FSDP 与 HSDP",
-          "topic": "讲解 distributed/parallel/data_parallel.py 的 DataParallelType（DDP/FSDP/HSDP）与对应的 train module 设置，理解分片策略与梯度归约；并结合本轮 #957 说明 DP 梯度平均为何要求损失按全局 loss token 数（DP 组 all-reduce 后除以 DP world size）归一化，OLMoDDPTrainModule 早已采用同一做法。"
+          "topic": "讲解 distributed/parallel/data_parallel.py 的 DataParallelType（DDP/FSDP/HSDP）与对应的 train module 设置，理解分片策略与梯度归约；并结合 #957 说明 DP 梯度平均为何要求损失按全局 loss token 数（DP 组 all-reduce 后除以 DP world size）归一化，OLMoDDPTrainModule 早已采用同一做法。"
         },
         {
           "action": "keep",
@@ -802,7 +805,7 @@
       "id": "u8",
       "lectures": [
         {
-          "action": "update",
+          "action": "keep",
           "depends_on": [
             "u6-l3"
           ],
@@ -1030,25 +1033,28 @@
           "learning_goals": [
             "理解 ViT 视觉编码器与连接器如何把图像特征注入语言模型",
             "掌握 image processor 与 token 化的配合",
-            "说明 Molmo2 式多模态模型的组件构成"
+            "说明 Molmo2 式多模态模型的组件构成",
+            "说明 MultimodalLMConfig.molmo2_0_6B()/molmo2_1_7B() 尺寸工厂与 prepare_molmo2_tokenizer/Molmo2TokenIds 在新数据管线（按源选择 token 布局）中的角色"
           ],
           "level": "advanced",
           "minimal_modules": [
             "VisionTransformer",
             "connector",
-            "image processor"
+            "image processor",
+            "Molmo2TokenIds"
           ],
           "order": 3,
-          "practice_task": "阅读 vision/config.py 与 image_vit.py，梳理'图像张量 → patch → ViT → connector → 语言模型输入'的形状变化链，用随机图像张量跑通一次视觉侧前向并记录各阶段形状。",
+          "practice_task": "阅读 vision/config.py 与 image_vit.py，梳理'图像张量 → patch → ViT → connector → 语言模型输入'的形状变化链，用随机图像张量跑通一次视觉侧前向并记录各阶段形状；再用 MultimodalLMConfig.molmo2_0_6B() 构建配置并与 molmo2_1_7B() 对比层数/宽度差异。",
           "source_files": [
             "src/olmo_core/nn/vision/config.py",
             "src/olmo_core/nn/vision/image_vit.py",
             "src/olmo_core/nn/vision/connector.py",
             "src/olmo_core/nn/vision/multimodal.py",
-            "src/olmo_core/nn/vision/molmo2_image_processor.py"
+            "src/olmo_core/nn/vision/molmo2_image_processor.py",
+            "src/olmo_core/nn/vision/molmo2_tokens.py"
           ],
           "title": "视觉编码器与多模态模型组件",
-          "topic": "讲解 nn/vision/ 的 ViT 视觉编码器、connector、Molmo2 图像处理器与 multimodal.py 如何把视觉能力接入 Transformer。"
+          "topic": "讲解 nn/vision/ 的 ViT 视觉编码器、connector、Molmo2 图像处理器与 multimodal.py 如何把视觉能力接入 Transformer；并介绍 #934 新增的 Qwen3-0.6B/1.7B 尺寸工厂（MultimodalLMConfig.molmo2_0_6B()/molmo2_1_7B()）与 molmo2_tokens.py 的 Molmo2TokenIds/prepare_molmo2_tokenizer——新多模态数据管线按源选择 token 布局的模型侧入口。"
         },
         {
           "action": "new",
@@ -1058,28 +1064,31 @@
           "filename": "u10-l4-multimodal-data.md",
           "id": "u10-l4",
           "learning_goals": [
-            "理解 message sequence → packing → collator 的多模态数据流",
-            "掌握 mixture weights 与多源多模态数据加载的组织方式",
-            "为自定义多模态数据源接入训练管线"
+            "理解 message sequence → 布局 → 截断 → 打包 → collate 的逐实例多模态数据流",
+            "说明 document 与 qwen3 两种消息布局的取舍与 prepare_molmo2_tokenizer 的配合（详见 u10-l3）",
+            "掌握 truncate_example 的图像结构 token 保护与 recompute_root_subsegments 分支权重重算条件",
+            "能模仿现有数据集模块为自定义'图像+文本'数据源写出接入骨架，并验证 collator 拒绝切断 <im_patch> token"
           ],
           "level": "advanced",
           "minimal_modules": [
-            "sequence builder",
+            "MessageSequence",
+            "消息布局（document/qwen3）",
+            "truncate_example",
             "packing",
-            "multimodal collator"
+            "collator"
           ],
           "order": 4,
-          "practice_task": "阅读 scripts/train/Molmo2-Stage1.py，画出 stage-1 训练的数据与模型配置全景图；再模仿 data/multimodal/ 下任一数据集模块，为一个假设的'图像+文本'数据源写出接入骨架代码。",
+          "practice_task": "阅读 sequence_builder.py 与 document_layout.py，梳理'message → token 序列（含图像 patch 占位）'的形状变化链；再模仿 data/multimodal/ 下任一数据集模块，为一个假设的'图像+文本'数据源写出接入骨架，用 packing + collator 组装一个 batch，并构造超长样本验证 truncate_example 不会切断图像结构 token、collator 拒绝切断 <im_patch>。",
           "source_files": [
+            "src/olmo_core/data/multimodal/message_sequence.py",
             "src/olmo_core/data/multimodal/sequence_builder.py",
+            "src/olmo_core/data/multimodal/document_layout.py",
+            "src/olmo_core/data/multimodal/sft_common.py",
             "src/olmo_core/data/multimodal/packing.py",
-            "src/olmo_core/data/multimodal/collator.py",
-            "src/olmo_core/data/multimodal/data_loader.py",
-            "src/olmo_core/data/multimodal/mixture_data_loader.py",
-            "src/scripts/train/Molmo2-Stage1.py"
+            "src/olmo_core/data/multimodal/collator.py"
           ],
           "title": "多模态数据管线：sequence builder、packing 与 collator",
-          "topic": "讲解 data/multimodal/ 的核心：message sequence 构建、多模态 packing、collator 与 mixture data loader，对应近期合入的 Multimodal 系列改动。"
+          "topic": "讲解 data/multimodal/ 的逐实例数据路径（#934 重构后）：MessageSequence 的构建（message_sequence.py/sequence_builder.py）、按数据源选择的 qwen3/document 消息布局（document_layout.py）、sft_common.py 的 truncate_example/truncate_for_format 加权截断（绝不切断图像结构 token，仅 recompute_root_subsequences=True 时重算分支权重）、packing.py 的打包契约与 collator.py 的拼装。混合加载与训练配方见 u10-l10。"
         },
         {
           "action": "new",
@@ -1091,25 +1100,28 @@
           "learning_goals": [
             "理解 OLMo-core 与 HF/MaxText 权重的命名与结构映射",
             "掌握 conversion 框架（state converter/mapping）的扩展方式",
-            "完成一次双向 checkpoint 转换并验证数值一致"
+            "完成一次双向 checkpoint 转换并验证数值一致",
+            "说明 save_hf_model 如何处理请求 dtype 与例外参数（KDA 衰减参数 A_log/dt_bias 在请求 BF16 时仍保持 FP32，#967）"
           ],
           "level": "advanced",
           "minimal_modules": [
             "state_converter",
             "HF 转换",
-            "MaxText 转换"
+            "MaxText 转换",
+            "save_hf_model dtype 策略"
           ],
           "order": 5,
-          "practice_task": "用 convert_checkpoint_to_hf.py 把一个小型 OLMo-core checkpoint 转成 HF 格式，再用 convert_checkpoint_from_hf.py 转回来，对比两次转换后模型参数是否逐项一致。",
+          "practice_task": "用 convert_checkpoint_to_hf.py 把一个小型 OLMo-core checkpoint 转成 HF 格式，再用 convert_checkpoint_from_hf.py 转回来，对比两次转换后模型参数是否逐项一致（若模型含 KDA 层，额外检查请求 BF16 导出时 A_log/dt_bias 是否仍为 FP32）。",
           "source_files": [
             "src/examples/huggingface/convert_checkpoint_to_hf.py",
             "src/examples/huggingface/convert_checkpoint_from_hf.py",
             "src/olmo_core/nn/conversion/state_converter.py",
             "src/olmo_core/nn/conversion/state_mapping.py",
-            "src/olmo_core/nn/maxtext/__init__.py"
+            "src/olmo_core/nn/maxtext/__init__.py",
+            "src/olmo_core/nn/hf/checkpoint.py"
           ],
           "title": "Checkpoint 转换：OLMo-core ↔ Hugging Face ↔ MaxText",
-          "topic": "讲解 examples/huggingface/ 的双向转换脚本、nn/conversion/ 的状态转换框架与 nn/maxtext/ 的 MaxText checkpoint 转换。"
+          "topic": "讲解 examples/huggingface/ 的双向转换脚本、nn/conversion/ 的状态转换框架、nn/maxtext/ 的 MaxText checkpoint 转换，以及 nn/hf/checkpoint.py 的 save_hf_model 导出策略——#967 起导出真实 KDA 层时即使调用方请求 BF16，也保留 A_log/dt_bias 于 FP32、其余权重按请求 dtype 处理。"
         },
         {
           "action": "new",
@@ -1134,15 +1146,15 @@
           "practice_task": "为你在 u6-l3 写的自定义回调补充一个 pytest 测试（含 parametrize），补全 Sphinx 风格 docstring，并依次通过 make style-check、make lint-check、make type-check。",
           "source_files": [
             "CONTRIBUTING.md",
-            "src/test/train/callbacks",
             "src/olmo_core/testing/distributed.py",
-            "src/test/data/composable/data_loader_test.py",
             "src/test/nn/ddp/helpers.py",
+            "src/test/nn/ddp/model_test.py",
+            "src/test/nn/parallel/distributed_test.py",
             "src/test/train/train_module/transformer/train_module_test.py",
             "Makefile"
           ],
           "title": "测试体系与贡献流程",
-          "topic": "讲解 src/test 的组织约定（test_* 命名、parametrize、@pytest.mark.gpu、分布式测试工具）、olmo_core.testing 工具与贡献时的格式/lint/类型检查要求；以 src/test/nn/ddp/helpers.py 为例说明如何把重复的分布式测试整合为共享 helper 与参数化套件，并以本轮新增的 src/test/train/train_module/transformer/train_module_test.py（run_distributed_test 拉起 CPU gloo 双/四 rank，parametrize FSDP/DDP × 微批划分，用单进程参照验证全局 token 均值）为最新范例。"
+          "topic": "讲解 src/test 的组织约定（test_* 命名、parametrize、@pytest.mark.gpu、分布式测试工具）、olmo_core.testing 工具与贡献时的格式/lint/类型检查要求；以 src/test/nn/ddp/helpers.py 说明如何把重复的分布式测试整合为共享 helper 与参数化套件，并以本轮最新范例收尾：train_module_test.py（run_distributed_test 拉起 CPU gloo 双/四 rank、parametrize FSDP/DDP × 微批划分、用单进程参照验证全局 token 均值）、model_test.py（OLMoDDP 下 KDA 衰减参数 FP32 保留的回归）与 distributed_test.py（梯度钩子弱引用释放 wrapper 的双 rank 回归）。"
         },
         {
           "action": "new",
@@ -1209,6 +1221,76 @@
           ],
           "title": "CompletedP 参数化：跨模块、宽度、深度、批量与时长的超参迁移",
           "topic": "讲解 nn/transformer/completedp.py 的 CompletedPConfig（宽度/深度缩放、from_base_model、fixed_kv_width）、残差分支缩放如何折入 LayerNorm.output_scale，以及 optim/completedp.py 的 CompletedPOptimConfig 如何按参数角色设置每组 AdamW 超参，并用 src/examples/completedp/ 的坐标检查示例验证。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u5-l3",
+            "u7-l1",
+            "u10-l1"
+          ],
+          "filename": "u10-l9-olmoddp-fused-path.md",
+          "id": "u10-l9",
+          "learning_goals": [
+            "跟踪 OLMoDDPModel 从参数物化 → 前向/反向 → 权重同步的 dtype 流转，说明为何 KDA 的 A_log/dt_bias 必须保 FP32（ULP/LR 死区：低学习率下 BF16 舍入使更新长期停滞）",
+            "理解 OLMoDDPOptimizer 的混合精度同步：扁平回写缓冲按 (process_group, dtype) 分组，FP32 主参数/动量/step 的 checkpoint 布局不变",
+            "解释 MultiGroupDDP 梯度钩子为何只持 wrapper 弱引用，以及这如何避免 Gloo 工作线程在 Python 退出时存活导致的 shutdown abort（#973）",
+            "会运行 model_test.py 与 distributed_test.py 的 CPU gloo 回归测试验证上述行为"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "OLMoDDPModel 精度策略",
+            "MultiGroupDistributedDataParallel",
+            "OLMoDDPOptimizer 混合精度同步",
+            "弱引用梯度钩子"
+          ],
+          "order": 9,
+          "practice_task": "画出 A_log/dt_bias 从参数物化、apply_dp 包装、优化器 step、权重回写到 HF 导出全程的 dtype 流转图，标出每一步的持有人与例外规则；然后跑通 src/test/nn/ddp/model_test.py 中 FP32 保留相关测试与 src/test/nn/parallel/distributed_test.py 的 wrapper 释放回归（CPU gloo 双 rank），解释 weakref 在 destroy_process_group 前后各完成了什么。",
+          "source_files": [
+            "src/olmo_core/nn/ddp/model.py",
+            "src/olmo_core/nn/parallel/distributed.py",
+            "src/olmo_core/optim/moe_optimizer.py",
+            "src/olmo_core/train/train_module/transformer/ddp_train_module.py",
+            "src/test/nn/ddp/model_test.py",
+            "src/test/nn/parallel/distributed_test.py"
+          ],
+          "title": "OLMoDDP 融合训练路径：精度策略、梯度钩子与进程组生命周期",
+          "topic": "专讲 MoE-v2 融合路径 OLMoDDP* 的内部实现（u5-l3/u7-l1 只浅尝辄止）：OLMoDDPModel 的 _cast_to_fwd_bwd_precision() 在 init_weights/apply_dp/eval_only 中把浮点参数 cast 到训练 dtype、但保留 KDA 的 A_log/dt_bias（及其梯度）于 FP32（#967）；OLMoDDPOptimizer 允许混合 BF16/FP32 参数、扁平回写缓冲按 (process_group, dtype) 分组；MultiGroupDistributedDataParallel 的梯度钩子只持 wrapper 弱引用，使 destroy_process_group 能在解释器退出前完成（#973 修复 CPU Gloo shutdown abort）；ddp_train_module.py 的 eval-only 模式沿用同一精度策略。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u10-l3",
+            "u10-l4",
+            "u9-l2"
+          ],
+          "filename": "u10-l10-molmo2-recipes-and-mixture-loading.md",
+          "id": "u10-l10",
+          "learning_goals": [
+            "理解 per-source epoch 与 get(index, epoch) 如何支撑可复现、可断点续训的混合数据加载",
+            "掌握 MultimodalMixtureConfig/MultimodalSourceConfig 的混合配置与 loader 状态在中途 epoch 的保存/恢复",
+            "说明 fs_cache 解码缓存与 mixture_weights 权重机制的作用",
+            "对照 stage-1 与 stage-2 配方，说明 SFT 阶段在数据混合（image_only_v9、多图数据集、sft_demo 模式）、优化器分组与学习率上的差异，并用内部脚本 CLI 驱动"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "mixture_data_loader",
+            "mixture_weights",
+            "fs_cache",
+            "Molmo2-Stage2 配方"
+          ],
+          "order": 10,
+          "practice_task": "阅读 Molmo2-Stage2.py 画出其混合配置树（各数据源、权重、消息布局），解释 loader 在 epoch 中途保存/恢复状态的做法；再用 dry_run 子命令跑通该脚本（无需真实集群），并对照 Molmo2-Stage1.py 的 --model_size=0.6b|1.7b 参数说明 Qwen3-0.6B/1.7B 尺寸如何切换（对应 MultimodalLMConfig.molmo2_0_6B()/molmo2_1_7B()）。",
+          "source_files": [
+            "src/olmo_core/data/multimodal/mixture_data_loader.py",
+            "src/olmo_core/data/multimodal/mixture_weights.py",
+            "src/olmo_core/data/multimodal/fs_cache.py",
+            "src/olmo_core/data/multimodal/mixtures/image_only_v9.py",
+            "src/scripts/train/Molmo2-Stage1.py",
+            "src/scripts/train/Molmo2-Stage2.py"
+          ],
+          "title": "Molmo2 训练配方：epoch 感知的混合加载与 stage-2 SFT",
+          "topic": "讲解 #934 带来的加载与配方层：mixture_data_loader.py 重写为 epoch 感知、可断点续训的混合数据加载（get(index, epoch)、MultimodalMixtureConfig/MultimodalSourceConfig、loader 状态恢复），mixture_weights.py 的权重机制与 fs_cache.py 的解码文档缓存；以及 Molmo2-Stage1.py（--model_size=0.6b|1.7b）与全新 stage-2 SFT 配方 Molmo2-Stage2.py（image_only_v9 混合、multi_image_datasets.py 多图数据集、PixMoCapDataset 的 sft_demo 模式）如何组装这些组件完成从预训练到 SFT 的完整配方。"
         }
       ],
       "level": "advanced",
