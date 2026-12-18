@@ -45,23 +45,23 @@
 
 | 文件 | 作用 |
 | --- | --- |
-| [src/olmo_core/eval/evaluator.py](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/evaluator.py) | `Evaluator` 抽象基类：批次迭代协议 + 指标三段式协议 |
-| [src/olmo_core/eval/metrics.py](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/metrics.py) | `Metric` / `MeanMetric`：可分布式归约的加权均值原语 |
-| [src/olmo_core/eval/lm_evaluator.py](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/lm_evaluator.py) | `LMEvaluator`：按 label 分桶计算 CE loss 与 PPL |
-| [src/olmo_core/eval/task_groups.py](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/task_groups.py) | 预置的下游评测任务名单（OLMES 风格任务名） |
-| [src/olmo_core/train/callbacks/evaluator_callback.py](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py) | `EvaluatorCallback`（评测执行引擎）与 `LMEvaluatorCallbackConfig` / `DownstreamEvaluator` / `DownstreamEvaluatorCallbackConfig` |
+| [src/olmo_core/eval/evaluator.py](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/evaluator.py) | `Evaluator` 抽象基类：批次迭代协议 + 指标三段式协议 |
+| [src/olmo_core/eval/metrics.py](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/metrics.py) | `Metric` / `MeanMetric`：可分布式归约的加权均值原语 |
+| [src/olmo_core/eval/lm_evaluator.py](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/lm_evaluator.py) | `LMEvaluator`：按 label 分桶计算 CE loss 与 PPL |
+| [src/olmo_core/eval/task_groups.py](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/task_groups.py) | 预置的下游评测任务名单（OLMES 风格任务名） |
+| [src/olmo_core/train/callbacks/evaluator_callback.py](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py) | `EvaluatorCallback`（评测执行引擎）与 `LMEvaluatorCallbackConfig` / `DownstreamEvaluator` / `DownstreamEvaluatorCallbackConfig` |
 
 联动文件（本讲会引用但不展开）：
 
 | 文件 | 本讲用到的部分 |
 | --- | --- |
-| [src/olmo_core/data/utils.py](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/data/utils.py) | `get_labels()`：从 batch 生成评估用 labels |
-| [src/olmo_core/train/train_module/transformer/train_module.py](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/train_module/transformer/train_module.py) | `eval_batch()`：评测专用的前向（逐 token 未归约 CE） |
-| [src/olmo_core/nn/lm_head.py](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/nn/lm_head.py) | `LMOutputWithLoss`：前向输出的四元组 |
-| [src/test/eval/lm_evaluator_test.py](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/test/eval/lm_evaluator_test.py) | `LMEvaluator` 的单元测试（实践的依据） |
-| [src/examples/llm/train.py](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/examples/llm/train.py) | 挂载评测回调的完整示例 |
+| [src/olmo_core/data/utils.py](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/data/utils.py) | `get_labels()`：从 batch 生成评估用 labels |
+| [src/olmo_core/train/train_module/transformer/train_module.py](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/train_module/transformer/train_module.py) | `eval_batch()`：评测专用的前向（逐 token 未归约 CE） |
+| [src/olmo_core/nn/lm_head.py](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/nn/lm_head.py) | `LMOutputWithLoss`：前向输出的四元组 |
+| [src/test/eval/lm_evaluator_test.py](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/test/eval/lm_evaluator_test.py) | `LMEvaluator` 的单元测试（实践的依据） |
+| [src/examples/llm/train.py](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/examples/llm/train.py) | 挂载评测回调的完整示例 |
 
-包的门面导出见 [src/olmo_core/eval/__init__.py:L5-L9](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/__init__.py#L5-L9)：`Evaluator`、`LMEvaluator`、`Metric`、`MeanMetric` 四个名字。
+包的门面见 [src/olmo_core/eval/__init__.py:L5-L20](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/__init__.py#L5-L20)：导出的名字已从早期的四个（`Evaluator`、`LMEvaluator`、`Metric`、`MeanMetric`）扩为六个——#936 新增了 `MultimodalLMEvaluator` 与 `MultimodalBlankImageEvaluator`。二者来自新文件 [src/olmo_core/eval/multimodal_lm_evaluator.py](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/multimodal_lm_evaluator.py)：`MultimodalLMEvaluator`（[L12-L24](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/multimodal_lm_evaluator.py#L12-L24)）按 `loss_masks` 统计多模态批次 response token 的加权 CE 与 PPL，`MultimodalBlankImageEvaluator`（[L94-L107](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/multimodal_lm_evaluator.py#L94-L107)）把图像张量替换为全零、构造「空白图像」对照组。它们服务于 OLMo 3.5 视觉对齐训练（本讲不展开，详见 u11-l2），本讲聚焦文本评测这条主线。
 
 ## 4. 核心概念与源码讲解
 
@@ -71,7 +71,7 @@
 
 #### 4.1.1 概念说明
 
-`Evaluator` 是「一次评测任务」的抽象：它知道**评测数据从哪来**（`batches` 或 `batches_factory`）、**每个 batch 前向后如何更新指标**、**最后如何汇总出最终数字**。它是纯抽象类（ABCMeta），库内有两个实现：`LMEvaluator`（算 PPL）和 `DownstreamEvaluator`（跑下游任务）。
+`Evaluator` 是「一次评测任务」的抽象：它知道**评测数据从哪来**（`batches` 或 `batches_factory`）、**每个 batch 前向后如何更新指标**、**最后如何汇总出最终数字**。它是纯抽象类（ABCMeta），库内的实现不止两个：本讲的两个主角 `LMEvaluator`（算 PPL）与 `DownstreamEvaluator`（跑下游任务，后者定义在 evaluator_callback.py 里），以及 #936 新增的 `MultimodalLMEvaluator` / `MultimodalBlankImageEvaluator`（多模态响应损失与空白图像对照，本讲不展开，详见 u11-l2）。
 
 `MeanMetric` 是支撑它的最小指标原语：一个可跨进程归约的**加权均值累加器**。任何「对一堆 per-token / per-instance 数值求平均」的评测指标（CE loss 就是典型）都可以用它实现。
 
@@ -96,19 +96,19 @@ evaluator.reset_metrics()          # 清零，为下一轮评测做准备
 
 #### 4.1.3 源码精读
 
-**构造函数：数据从哪来。** [src/olmo_core/eval/evaluator.py:L34-L55](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/evaluator.py#L34-L55) 要求 `batches`（现成的可迭代对象，比如一个 `NumpyDataLoader` 或普通 list）与 `batches_factory`（延迟构建的工厂，`DownstreamEvaluator` 的 `lazy=True` 用它）二选一。`deterministic=True` 时的含义在类 docstring 里讲得很细：每次评测把数据加载器 reset 后用**固定 epoch=1** 重洗牌，保证被 `eval_duration` 截断的评测轮之间读到相同批次。
+**构造函数：数据从哪来。** [src/olmo_core/eval/evaluator.py:L34-L55](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/evaluator.py#L34-L55) 要求 `batches`（现成的可迭代对象，比如一个 `NumpyDataLoader` 或普通 list）与 `batches_factory`（延迟构建的工厂，`DownstreamEvaluator` 的 `lazy=True` 用它）二选一。`deterministic=True` 时的含义在类 docstring 里讲得很细：每次评测把数据加载器 reset 后用**固定 epoch=1** 重洗牌，保证被 `eval_duration` 截断的评测轮之间读到相同批次。
 
-**迭代协议。** [src/olmo_core/eval/evaluator.py:L57-L75](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/evaluator.py#L57-L75) 是 `__iter__`：如果 `batches` 是 `DataLoaderBase`，先 `reset()`（注释明确说：先清簿记再洗牌，让被截断的评测总是从 batch 0 重新开始），按 `deterministic` 决定是否固定 epoch 洗牌；迭代完再 `reset()` 一次收尾。普通 list 则直接迭代。
+**迭代协议。** [src/olmo_core/eval/evaluator.py:L57-L75](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/evaluator.py#L57-L75) 是 `__iter__`：如果 `batches` 是 `DataLoaderBase`，先 `reset()`（注释明确说：先清簿记再洗牌，让被截断的评测总是从 batch 0 重新开始），按 `deterministic` 决定是否固定 epoch 洗牌；迭代完再 `reset()` 一次收尾。普通 list 则直接迭代。
 
-**三个抽象方法。** [src/olmo_core/eval/evaluator.py:L91-L118](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/evaluator.py#L91-L118) 定义协议：
+**三个抽象方法。** [src/olmo_core/eval/evaluator.py:L91-L118](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/evaluator.py#L91-L118) 定义协议：
 
 - `update_metrics(batch, ce_loss, logits)`：吃一个刚前向完的 batch。docstring 约定 `ce_loss` 是**未归约**的逐 token loss，形状 `(batch_size, seq_len - 1)`。
 - `compute_metrics()`：输出最终指标，文档要求「已经归约好」。
 - `reset_metrics()`：清零。
 
-**MeanMetric 的累加。** [src/olmo_core/eval/metrics.py:L67-L79](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/metrics.py#L67-L79) 把值和权重广播到同形后累加 `weighted_sum` 与 `weight` 两个标量——注意它只存**两个数字**，不管来的是标量还是一个大张量，这正是它能高效处理百万级 token 的原因。
+**MeanMetric 的累加。** [src/olmo_core/eval/metrics.py:L67-L79](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/metrics.py#L67-L79) 把值和权重广播到同形后累加 `weighted_sum` 与 `weight` 两个标量——注意它只存**两个数字**，不管来的是标量还是一个大张量，这正是它能高效处理百万级 token 的原因。
 
-**MeanMetric 的分布式归约。** [src/olmo_core/eval/metrics.py:L81-L89](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/metrics.py#L81-L89) 在 `compute()` 里对 `weighted_sum` 和 `weight` 分别做 all-reduce 再相除。底层 [src/olmo_core/distributed/utils.py:L387-L403](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/distributed/utils.py#L387-L403) 的 `all_reduce_value` 有个重要性质：**未初始化分布式时原样返回**（单进程零开销退化）。两处细节值得注意：
+**MeanMetric 的分布式归约。** [src/olmo_core/eval/metrics.py:L81-L89](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/metrics.py#L81-L89) 在 `compute()` 里对 `weighted_sum` 和 `weight` 分别做 all-reduce 再相除。底层 [src/olmo_core/distributed/utils.py:L387-L403](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/distributed/utils.py#L387-L403) 的 `all_reduce_value` 有个重要性质：**未初始化分布式时原样返回**（单进程零开销退化）。两处细节值得注意：
 
 - 各 rank 的 `weight`（token 数）通常不同，所以「先各自累加、最后全局除总 token 数」才是语义正确的平均——等价于 u7-l2 里张量并行损失归约的「除以全局有效 token 数」思想。
 - 归约发生在 `compute()` 而不是每步 `update()`，评测循环内**零集合通信**，只在每轮评测结束时通信两次。
@@ -197,11 +197,11 @@ print("total tokens =", {k: v.item() for k, v in ev.compute_metrics().items()}) 
 
 #### 4.2.3 源码精读
 
-**构造：每个 label 一个 MeanMetric。** [src/olmo_core/eval/lm_evaluator.py:L29-L39](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/lm_evaluator.py#L29-L39) 把 `labels` 序列变成 `{label: MeanMetric}` 字典。类 docstring（[L14-L27](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/lm_evaluator.py#L14-L27)）用 `.. important::` 强调了契约：**batch 必须含 `metadata` 列表，且每个字典有 `label` 字段**。
+**构造：每个 label 一个 MeanMetric。** [src/olmo_core/eval/lm_evaluator.py:L29-L39](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/lm_evaluator.py#L29-L39) 把 `labels` 序列变成 `{label: MeanMetric}` 字典。类 docstring（[L14-L27](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/lm_evaluator.py#L14-L27)）用 `.. important::` 强调了契约：**batch 必须含 `metadata` 列表，且每个字典有 `label` 字段**。
 
-**工厂方法：从数据集一步构建。** [src/olmo_core/eval/lm_evaluator.py:L41-L92](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/lm_evaluator.py#L41-L92) 的 `from_numpy_dataset` 做四件事：①扫描数据集所有文件的 metadata 收集 label 集合，缺 `label` 直接抛 `OLMoConfigurationError`（[L60-L66](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/lm_evaluator.py#L60-L66)）；②`dataset.prepare()` 生成索引缓存；③按 DP 进程组的 world size/rank 切分数据（[L71-L84](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/lm_evaluator.py#L71-L84)），保证多卡评测不重不漏；④组装 `LMEvaluator`。
+**工厂方法：从数据集一步构建。** [src/olmo_core/eval/lm_evaluator.py:L41-L92](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/lm_evaluator.py#L41-L92) 的 `from_numpy_dataset` 做四件事：①扫描数据集所有文件的 metadata 收集 label 集合，缺 `label` 直接抛 `OLMoConfigurationError`（[L60-L66](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/lm_evaluator.py#L60-L66)）；②`dataset.prepare()` 生成索引缓存；③按 DP 进程组的 world size/rank 切分数据（[L71-L84](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/lm_evaluator.py#L71-L84)），保证多卡评测不重不漏；④组装 `LMEvaluator`。
 
-**update_metrics：路由与掩码。** [src/olmo_core/eval/lm_evaluator.py:L94-L107](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/lm_evaluator.py#L94-L107)：
+**update_metrics：路由与掩码。** [src/olmo_core/eval/lm_evaluator.py:L94-L107](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/lm_evaluator.py#L94-L107)：
 
 ```python
 if ce_loss is None:
@@ -213,13 +213,13 @@ for idx, (metadata, tokens_loss) in enumerate(zip(batch["metadata"], ce_loss)):
     metric.update(tokens_loss)
 ```
 
-注意 `ce_loss is None` 的场景（[L97-L101](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/lm_evaluator.py#L97-L101) 的注释）：开启上下文并行（CP）或张量并行（TP）时，收集完整 logits 没有必要，前向只产出本 rank 分片上的逐 token CE——`LMEvaluator` 只依赖 `ce_loss`，天然兼容 CP/TP。这解释了 [train_module.py:L539-L544](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/train_module/transformer/train_module.py#L539-L544) 里 `eval_batch` 的注释：「CP 和 TP 支持 PPL 评测，需要完整 logits 的下游评测会自然失败」。
+注意 `ce_loss is None` 的场景（[L97-L101](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/lm_evaluator.py#L97-L101) 的注释）：开启上下文并行（CP）或张量并行（TP）时，收集完整 logits 没有必要，前向只产出本 rank 分片上的逐 token CE——`LMEvaluator` 只依赖 `ce_loss`，天然兼容 CP/TP。这解释了 [train_module.py:L555-L557](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/train_module/transformer/train_module.py#L555-L557) 里 `eval_batch` 的注释：「CP 和 TP 支持 PPL 评测，需要完整 logits 的下游评测会自然失败」。
 
-**compute_metrics：CE 与 PPL 成对输出。** [src/olmo_core/eval/lm_evaluator.py:L109-L122](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/lm_evaluator.py#L109-L122) 有个容易忽略的防御动作：先对每个 label 调一次 `metric.update(0.0, 0.0)`（值为 0、**权重也为 0**），保证「本轮没被轮到的 label」也能产出 NaN 而不是除零崩溃——多数据集评测被 `eval_duration` 截断时就会发生这种情况。指标名固定为 `f"{label}/CE loss"` 与 `f"{label}/PPL"`。
+**compute_metrics：CE 与 PPL 成对输出。** [src/olmo_core/eval/lm_evaluator.py:L109-L122](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/lm_evaluator.py#L109-L122) 有个容易忽略的防御动作：先对每个 label 调一次 `metric.update(0.0, 0.0)`（值为 0、**权重也为 0**），保证「本轮没被轮到的 label」也能产出 NaN 而不是除零崩溃——多数据集评测被 `eval_duration` 截断时就会发生这种情况。指标名固定为 `f"{label}/CE loss"` 与 `f"{label}/PPL"`。
 
-**reset_metrics。** [src/olmo_core/eval/lm_evaluator.py:L124-L126](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/lm_evaluator.py#L124-L126) 逐 label 清零。
+**reset_metrics。** [src/olmo_core/eval/lm_evaluator.py:L124-L126](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/lm_evaluator.py#L124-L126) 逐 label 清零。
 
-**前向侧的配合**（谁产出 `ce_loss`）：[train_module.py:L539-L581](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/train_module/transformer/train_module.py#L539-L581) 的 `eval_batch` 与训练前向的关键差异：`loss_reduction="none"`（逐 token 不归约）、`torch.no_grad` 语境（由回调包）、CP/TP 下按分片裁剪 `label_mask` 并 `return_logits=False`。返回的 [lm_head.py:L192-L200](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/nn/lm_head.py#L192-L200) 的 `LMOutputWithLoss` 四元组中，回调只取 `logits` 与 `ce_loss`。
+**前向侧的配合**（谁产出 `ce_loss`）：[train_module.py:L552-L594](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/train_module/transformer/train_module.py#L552-L594) 的 `eval_batch` 与训练前向的关键差异：`loss_reduction="none"`（逐 token 不归约）、`torch.no_grad` 语境（由回调包）、CP/TP 下按分片裁剪 `label_mask` 并 `return_logits=False`。返回的 [lm_head.py:L192-L200](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/nn/lm_head.py#L192-L200) 的 `LMOutputWithLoss` 四元组中，回调只取 `logits` 与 `ce_loss`。
 
 #### 4.2.4 代码实践
 
@@ -233,9 +233,9 @@ for idx, (metadata, tokens_loss) in enumerate(zip(batch["metadata"], ce_loss)):
    pytest -v src/test/eval/lm_evaluator_test.py
    ```
 
-2. 阅读测试的构造辅助 [lm_evaluator_test.py:L6-L9](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/test/eval/lm_evaluator_test.py#L6-L9)：`batches=iter([])`、labels=[\"c4\",\"wiki\"]——注意 `LMEvaluator` 可以**完全脱离模型**测试，因为 `update_metrics` 直接吃 `ce_loss` 张量。
+2. 阅读测试的构造辅助 [lm_evaluator_test.py:L6-L9](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/test/eval/lm_evaluator_test.py#L6-L9)：`batches=iter([])`、labels=[\"c4\",\"wiki\"]——注意 `LMEvaluator` 可以**完全脱离模型**测试，因为 `update_metrics` 直接吃 `ce_loss` 张量。
 
-3. 模仿 [lm_evaluator_test.py:L65-L75](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/test/eval/lm_evaluator_test.py#L65-L75)（多 label 路由）与 [L78-L88](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/test/eval/lm_evaluator_test.py#L78-L88)（PPL 断言），自己写一个三 label 的例子（示例代码）：
+3. 模仿 [lm_evaluator_test.py:L65-L75](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/test/eval/lm_evaluator_test.py#L65-L75)（多 label 路由）与 [L78-L88](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/test/eval/lm_evaluator_test.py#L78-L88)（PPL 断言），自己写一个三 label 的例子（示例代码）：
 
    ```python
    import torch
@@ -256,18 +256,18 @@ for idx, (metadata, tokens_loss) in enumerate(zip(batch["metadata"], ce_loss)):
 
 **需要观察的现象**：pytest 全绿（9 个测试）；自定义脚本输出三对指标：`c4/CE loss=1.5`、`wiki/CE loss=3.5`、`code/CE loss=5.5`，且每个 `PPL` 恰为对应 CE 的 `exp`（如 `c4/PPL ≈ 4.4817`）。
 
-**预期结果**：如上；若把某个 label 从 batch 的 metadata 里删掉（但保留在 `labels` 参数中），该 label 的输出是 NaN（dummy update 技巧生效），其余不受影响——这正是 [lm_evaluator_test.py:L105-L115](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/test/eval/lm_evaluator_test.py#L105-L115) 锁定的行为。
+**预期结果**：如上；若把某个 label 从 batch 的 metadata 里删掉（但保留在 `labels` 参数中），该 label 的输出是 NaN（dummy update 技巧生效），其余不受影响——这正是 [lm_evaluator_test.py:L105-L115](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/test/eval/lm_evaluator_test.py#L105-L115) 锁定的行为。
 
 #### 4.2.5 小练习与答案
 
 **练习 1**：`update_metrics` 里 `masked_select(label_mask)` 过滤掉的位置会以什么方式影响最终 CE？
-**答案**：被过滤的位置既不进入 `weighted_sum` 也不进入 `weight`，等价于从平均里剔除——即 padding、文档拼接边界等「不该计损失」的位置不污染指标。对照 [lm_evaluator_test.py:L118-L131](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/test/eval/lm_evaluator_test.py#L118-L131)：两个实例各选 2 个位置，均值是 4 个值的平均 4.5。
+**答案**：被过滤的位置既不进入 `weighted_sum` 也不进入 `weight`，等价于从平均里剔除——即 padding、文档拼接边界等「不该计损失」的位置不污染指标。对照 [lm_evaluator_test.py:L118-L131](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/test/eval/lm_evaluator_test.py#L118-L131)：两个实例各选 2 个位置，均值是 4 个值的平均 4.5。
 
 **练习 2**：为什么 PPL 要在 `compute_metrics` 里用 `torch.exp(ce_loss)` 算，而不是在 update 时对每个 token 先取 exp 再平均？
 **答案**：PPL 定义为 \( e^{\text{CE}} \)，即**先算术平均再指数**；若先 exp 再平均得到的是「几何平均概率的倒数」的另一种（错误的）统计，两者数值差异巨大（Jensen 不等式）。
 
 **练习 3**：CP/TP 开启时 `logits` 为 None、`ce_loss` 是本 rank 分片上的局部值，`LMEvaluator` 为什么仍然正确？
-**答案**：label_mask 与 ce_loss 按同样的方式分片（[train_module.py:L548-L564](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/train_module/transformer/train_module.py#L548-L564)），每个 rank 只 update 自己分片上的 token loss；`MeanMetric.compute()` 的 all-reduce 把各 rank 的部分和与 token 数加总后相除，结果等于全序列的平均。
+**答案**：label_mask 与 ce_loss 按同样的方式分片（[train_module.py:L561-L577](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/train_module/transformer/train_module.py#L561-L577)），每个 rank 只 update 自己分片上的 token loss；`MeanMetric.compute()` 的 all-reduce 把各 rank 的部分和与 token 数加总后相除，结果等于全序列的平均。
 
 ### 4.3 task_groups 与 DownstreamEvaluator：下游能力评测的组织
 
@@ -277,7 +277,7 @@ PPL 只衡量「像不像训练分布」，不直接衡量「会不会做题」�
 
 OLMo-core 对此的分工是：**任务逻辑在外部库 `olmo_eval`**（可选依赖，import 放在函数体内），OLMo-core 只负责两件事：
 
-1. [task_groups.py](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/task_groups.py) 维护**任务名单单**（纯字符串列表，无任何依赖）；
+1. [task_groups.py](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/task_groups.py) 维护**任务名单单**（纯字符串列表，无任何依赖）；
 2. `DownstreamEvaluator`（定义在 evaluator_callback.py 里）把 `olmo_eval` 的任务数据集包装成 `Evaluator` 协议，接进 `EvaluatorCallback`。
 
 任务名的语法大致是 `{数据集}_{split}_{指标}_{shot 数}[_fast]`，例如 `mmlu_stem_val_mc_5shot_fast`、`gsm8k_gold_bpb_5shot`。指标缩写可对照 `DownstreamEvaluator.metric_type_to_label` 映射表理解：`bpb_v1` 是 bits per byte（生成式、按字节归一化的负对数似然），`acc_v1`/`len_norm_v1`/`pmi_dc_v1` 是几种选择题打分方式（准确率、长度归一化准确率、PMI-DC 准确率）。`rc`/`mc` 是 OLMES 评测体系里两种多选作答方式的缩写（精确展开待确认，可查 olmo_eval 文档）；`_fast` 后缀表示更快的子集/实现（待确认）。
@@ -304,13 +304,13 @@ DownstreamEvaluatorCallbackConfig.build(trainer)
 
 #### 4.3.3 源码精读
 
-**任务名单。** [task_groups.py:L4-L77](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/task_groups.py#L4-L77) 的 `FULL_TASKS_SMALL_COMPUTE` 面向「不指望模型学会做选择题」的短训练（注释原话），大量任务用 `_rc_` 变体与 BPB 生成式指标；[L80-L125](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/task_groups.py#L80-L125) 的 `FULL_TASKS_LARGE_COMPUTE` 面向长训练，选择题换成 `_mc_..._fast` 变体。文件顶部的注释（如 [L8-L9](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/task_groups.py#L8-L9) hellaswag 用 1K 子集、[L13-L15](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/task_groups.py#L13-L15) boolq/openbookqa「噪声太大不值得跟踪」）本身就是经验之谈，值得一读。[L165-L170](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/task_groups.py#L165-L170) 汇总成 `TASK_GROUPS` 字典：`full__small_compute`、`full__large_compute`、`full`（前两者并集去重，[L128](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/task_groups.py#L128)）、`fast`（约快 2-3 倍的子集，[L131-L162](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/task_groups.py#L131-L162)）。
+**任务名单。** [task_groups.py:L4-L77](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/task_groups.py#L4-L77) 的 `FULL_TASKS_SMALL_COMPUTE` 面向「不指望模型学会做选择题」的短训练（注释原话），大量任务用 `_rc_` 变体与 BPB 生成式指标；[L80-L125](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/task_groups.py#L80-L125) 的 `FULL_TASKS_LARGE_COMPUTE` 面向长训练，选择题换成 `_mc_..._fast` 变体。文件顶部的注释（如 [L8-L9](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/task_groups.py#L8-L9) hellaswag 用 1K 子集、[L13-L15](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/task_groups.py#L13-L15) boolq/openbookqa「噪声太大不值得跟踪」）本身就是经验之谈，值得一读。[L165-L170](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/task_groups.py#L165-L170) 汇总成 `TASK_GROUPS` 字典：`full__small_compute`、`full__large_compute`、`full`（前两者并集去重，[L128](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/task_groups.py#L128)）、`fast`（约快 2-3 倍的子集，[L131-L162](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/task_groups.py#L131-L162)）。
 
-**DownstreamEvaluator 的构造。** [evaluator_callback.py:L333-L363](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L333-L363) 先校验任务名（`_all_tasks()` 来自 [L306-L310](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L306-L310)，`@cache` 保证 `olmo_eval.list_tasks()` 只调用一次）；`lazy=True` 时把 `batches_factory` 设为 `_build_data_loader`，把「拉取任务数据」推迟到第一次评测——几十个任务的初始化成本可观，lazy 让「训练到第 N 步才第一次评测」的 run 不必在启动时就下载数据。
+**DownstreamEvaluator 的构造。** [evaluator_callback.py:L333-L363](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L333-L363) 先校验任务名（`_all_tasks()` 来自 [L306-L310](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L306-L310)，`@cache` 保证 `olmo_eval.list_tasks()` 只调用一次）；`lazy=True` 时把 `batches_factory` 设为 `_build_data_loader`，把「拉取任务数据」推迟到第一次评测——几十个任务的初始化成本可观，lazy 让「训练到第 N 步才第一次评测」的 run 不必在启动时就下载数据。
 
-**数据加载器构建。** [evaluator_callback.py:L369-L446](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L369-L446)：`build_task` 按 `EvalBatchSpec` 的 `max_sequence_length` 裁剪任务上下文；序列长度超限直接抛 `OLMoConfigurationError`（[L403-L410](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L403-L410)）；tokens 计的 batch size 要换算成实例数（[L412-L431](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L412-L431)，fixed_sequence_length 时还要求整除）；分布式时用 `DistributedSampler`（[L393-L401](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L393-L401)）。`EvalBatchSpec`（评估批大小按 tokens 还是 instances 计）定义在 [train_module.py:L27-L70](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/train_module/train_module.py#L27-L70)。
+**数据加载器构建。** [evaluator_callback.py:L369-L446](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L369-L446)：`build_task` 按 `EvalBatchSpec` 的 `max_sequence_length` 裁剪任务上下文；序列长度超限直接抛 `OLMoConfigurationError`（[L403-L410](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L403-L410)）；tokens 计的 batch size 要换算成实例数（[L412-L431](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L412-L431)，fixed_sequence_length 时还要求整除）；分布式时用 `DistributedSampler`（[L393-L401](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L393-L401)）。`EvalBatchSpec`（评估批大小按 tokens 还是 instances 计）定义在 [train_module.py:L27-L70](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/train_module/train_module.py#L27-L70)。
 
-**指标更新与输出。** [evaluator_callback.py:L448-L459](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L448-L459) 的 `update_metrics` 与 `LMEvaluator` 恰好互补：`del ce_loss`，**必须有完整 logits**，否则抛 RuntimeError 并明确提示「CP/TP 下请关闭下游评测」。[L461-L468](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L461-L468) 把 `olmo_eval` 的 ICLMetric 结果按 [L314-L331](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L314-L331) 的 `metric_type_to_label` 映射成 `"{task} ({指标中文名})"` 形式的键。
+**指标更新与输出。** [evaluator_callback.py:L448-L459](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L448-L459) 的 `update_metrics` 与 `LMEvaluator` 恰好互补：`del ce_loss`，**必须有完整 logits**，否则抛 RuntimeError 并明确提示「CP/TP 下请关闭下游评测」。[L461-L468](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L461-L468) 把 `olmo_eval` 的 ICLMetric 结果按 [L314-L331](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L314-L331) 的 `metric_type_to_label` 映射成 `"{task} ({指标中文名})"` 形式的键。
 
 #### 4.3.4 代码实践（源码阅读型）
 
@@ -331,7 +331,7 @@ shared = set(FULL_TASKS_SMALL_COMPUTE) & set(FULL_TASKS_LARGE_COMPUTE)
 print("两个 full 组共有的任务数:", len(shared), sorted(shared)[:5])
 ```
 
-**需要观察的现象**：`full` 的任务数小于两个 full 组之和（去重）；`only_fast` **非空**——例如 `arc_challenge_test_bpb_5shot` 出现在 `FAST_TASKS`（[task_groups.py:L133](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/eval/task_groups.py#L133)），但两个 FULL 组里只有它的 `rc`/`mc` 变体；两个 full 组共有的任务如 `hellaswag_rc_5shot`、`winogrande_val_rc_5shot`。
+**需要观察的现象**：`full` 的任务数小于两个 full 组之和（去重）；`only_fast` **非空**——例如 `arc_challenge_test_bpb_5shot` 出现在 `FAST_TASKS`（[task_groups.py:L133](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/eval/task_groups.py#L133)），但两个 FULL 组里只有它的 `rc`/`mc` 变体；两个 full 组共有的任务如 `hellaswag_rc_5shot`、`winogrande_val_rc_5shot`。
 
 **预期结果**：如上；结论是 `fast` 并非 `full` 的严格子集，选组时要按名字而不是想当然。具体输出数值待本地验证。
 
@@ -378,15 +378,15 @@ perform_eval(prefix="eval"):
   cancel_after_first_eval 为真 → trainer.cancel_run(no_sync=True)
 ```
 
-指标全名 = `"{prefix}/{evaluator.name}/{指标名}"`。对 `LMEvaluatorCallbackConfig` 构建的评测器（`name="lm"`，[L287](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L287)），label 为 `c4-validation` 时即 `eval/lm/c4-validation/CE loss` 与 `eval/lm/c4-validation/PPL`。
+指标全名 = `"{prefix}/{evaluator.name}/{指标名}"`。对 `LMEvaluatorCallbackConfig` 构建的评测器（`name="lm"`，[L287](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L287)），label 为 `c4-validation` 时即 `eval/lm/c4-validation/CE loss` 与 `eval/lm/c4-validation/PPL`。
 
 #### 4.4.3 源码精读
 
-**回调字段。** [evaluator_callback.py:L49-L97](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L49-L97)：`evaluators` 列表、`eval_interval`（默认 1000 步）、`fixed_steps`（定点评测）、`eval_on_startup` / `eval_on_finish`、`cancel_after_first_eval`（配合 `eval_on_startup=True` 可实现「只评测不训练」，常用于评测已训练的 checkpoint）、`eval_duration`（默认 1 epoch，可截断评测循环）、`log_interval`（控制台进度日志频率）。
+**回调字段。** [evaluator_callback.py:L49-L97](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L49-L97)：`evaluators` 列表、`eval_interval`（默认 1000 步）、`fixed_steps`（定点评测）、`eval_on_startup` / `eval_on_finish`、`cancel_after_first_eval`（配合 `eval_on_startup=True` 可实现「只评测不训练」，常用于评测已训练的 checkpoint）、`eval_duration`（默认 1 epoch，可截断评测循环）、`log_interval`（控制台进度日志频率）。
 
-**触发时机。** [evaluator_callback.py:L113-L120](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L113-L120) 的 `post_step`：`step <= 1` 跳过（第 1 步模型刚更新一次，评了没意义且拖慢启动），之后按 interval 或 fixed_steps 触发。`pre_train`/`post_train` 见 [L105-L111](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L105-L111)。`post_attach`（[L98-L103](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L98-L103)）校验 train module 必须是 `TransformerTrainModule` / `OLMoDDPTrainModule`，因为它要调用 `eval_batch`。
+**触发时机。** [evaluator_callback.py:L113-L120](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L113-L120) 的 `post_step`：`step <= 1` 跳过（第 1 步模型刚更新一次，评了没意义且拖慢启动），之后按 interval 或 fixed_steps 触发。`pre_train`/`post_train` 见 [L105-L111](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L105-L111)。`post_attach`（[L98-L103](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L98-L103)）校验 train module 必须是 `TransformerTrainModule` / `OLMoDDPTrainModule`，因为它要调用 `eval_batch`。
 
-**评测主循环。** [evaluator_callback.py:L139-L166](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L139-L166)：核心四行是
+**评测主循环。** [evaluator_callback.py:L139-L166](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L139-L166)：核心四行是
 
 ```python
 labels = get_labels(batch)
@@ -395,19 +395,19 @@ logits, _, ce_loss, _ = output
 evaluator.update_metrics(batch, ce_loss, logits)
 ```
 
-外层 `torch.no_grad()`，token 数按 `batch["input_ids"].numel() * dp_world_size` 估算（喂给 `Duration.tokens` 型截断）。截断判断在 [L161-L163](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L161-L163)，`Duration.due` 的语义见 [common.py:L94-L105](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/common.py#L94-L105)（steps/tokens 用 `>=`，epochs 用严格 `>`——所以 `Duration.epochs(1)` 传 `epoch=1` 时**不**到期，跑完整个数据集才自然结束）。
+外层 `torch.no_grad()`，token 数按 `batch["input_ids"].numel() * dp_world_size` 估算（喂给 `Duration.tokens` 型截断）。截断判断在 [L161-L163](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L161-L163)，`Duration.due` 的语义见 [common.py:L94-L105](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/common.py#L94-L105)（steps/tokens 用 `>=`，epochs 用严格 `>`——所以 `Duration.epochs(1)` 传 `epoch=1` 时**不**到期，跑完整个数据集才自然结束）。
 
-**指标记录。** [evaluator_callback.py:L170-L187](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L170-L187)：compute 后逐指标 `trainer.record_metric(f"{prefix}/{evaluator.name}/{name}", value)`（`record_metric` 的签名见 [trainer.py:L1244-L1266](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/trainer.py#L1244-L1266)），随后由 ConsoleLogger/WandB 等消费者回调接管展示。这里**没有传 reduce_type**——因为 `compute_metrics()` 已经在 `MeanMetric` 里归约过了，这是与训练指标（`ReduceType.mean`）不同的归约路径。
+**指标记录。** [evaluator_callback.py:L170-L187](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L170-L187)：compute 后逐指标 `trainer.record_metric(f"{prefix}/{evaluator.name}/{name}", value)`（`record_metric` 的签名见 [trainer.py:L1244-L1266](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/trainer.py#L1244-L1266)），随后由 ConsoleLogger/WandB 等消费者回调接管展示。这里**没有传 reduce_type**——因为 `compute_metrics()` 已经在 `MeanMetric` 里归约过了，这是与训练指标（`ReduceType.mean`）不同的归约路径。
 
-**评测速度也是指标。** [evaluator_callback.py:L189-L211](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L189-L211) 记录 `throughput/in-loop eval time (s)` 与 `throughput/in-loop eval batches`，用 `MetricMergeStrategy.sum` 合并（同名指标多次记录时求和而非告警）——评测开销可观测，方便权衡 eval_interval。
+**评测速度也是指标。** [evaluator_callback.py:L189-L211](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L189-L211) 记录 `throughput/in-loop eval time (s)` 与 `throughput/in-loop eval batches`，用 `MetricMergeStrategy.sum` 合并（同名指标多次记录时求和而非告警）——评测开销可观测，方便权衡 eval_interval。
 
-**只评不训。** [evaluator_callback.py:L213-L217](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L213-L217)：`cancel_after_first_eval` 时调 `trainer.cancel_run(..., no_sync=True)`，注释说明所有 rank 同时到达这里所以无需再同步。
+**只评不训。** [evaluator_callback.py:L213-L217](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L213-L217)：`cancel_after_first_eval` 时调 `trainer.cancel_run(..., no_sync=True)`，注释说明所有 rank 同时到达这里所以无需再同步。
 
-**LMEvaluatorCallbackConfig.build。** [evaluator_callback.py:L239-L303](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L239-L303) 做三件事：①校验数据集序列长度不超过 train module 的 eval 上限（[L250-L258](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L250-L258)）；②把 `EvalBatchSpec` 换算成**全局** eval batch size（tokens 直接乘 DP world size，instances 还要乘序列长度，[L260-L272](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L260-L272)）；③要求 eval_dataset 构建产物是 `NumpyPaddedFSLDataset`、trainer 的 data_loader 是文本类加载器（复用它的 collator），然后 `LMEvaluator.from_numpy_dataset(...)` 并包进 `EvaluatorCallback`。
+**LMEvaluatorCallbackConfig.build。** [evaluator_callback.py:L239-L303](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L239-L303) 做三件事：①校验数据集序列长度不超过 train module 的 eval 上限（[L250-L258](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L250-L258)）；②把 `EvalBatchSpec` 换算成**全局** eval batch size（tokens 直接乘 DP world size，instances 还要乘序列长度，[L260-L272](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L260-L272)）；③要求 eval_dataset 构建产物是 `NumpyPaddedFSLDataset`、trainer 的 data_loader 是文本类加载器（复用它的 collator），然后 `LMEvaluator.from_numpy_dataset(...)` 并包进 `EvaluatorCallback`。
 
-**DownstreamEvaluatorCallbackConfig.build。** [evaluator_callback.py:L489-L530](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/evaluator_callback.py#L489-L530)：要求 `tokenizer.identifier` 非空（要实例化真实的 `olmo_eval.HFTokenizer`），逐任务构建 `DownstreamEvaluator`（`sorted(tasks)` 保证确定性顺序）。
+**DownstreamEvaluatorCallbackConfig.build。** [evaluator_callback.py:L489-L530](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/evaluator_callback.py#L489-L530)：要求 `tokenizer.identifier` 非空（要实例化真实的 `olmo_eval.HFTokenizer`），逐任务构建 `DownstreamEvaluator`（`sorted(tasks)` 保证确定性顺序）。
 
-**真实用法。** [examples/llm/train.py:L229-L250](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/examples/llm/train.py#L229-L250) 展示了两个配置类并列挂载的写法：`lm_evaluator` 用 c4 验证集每 250 步评 50 个 batch（`Duration.steps(50)`），`downstream_evaluator` 每 250 步跑 hellaswag。另一个高级用法：[model_merger.py:L312-L322](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/model_merger.py#L312-L322) 的模型合并回调直接复用 `perform_eval(prefix="eval/merged")`，让合并后的模型用**不同前缀**记指标、与正常 eval 并列可比——`prefix` 参数就是为这种复用设计的。
+**真实用法。** [examples/llm/train.py:L229-L250](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/examples/llm/train.py#L229-L250) 展示了两个配置类并列挂载的写法：`lm_evaluator` 用 c4 验证集每 250 步评 50 个 batch（`Duration.steps(50)`），`downstream_evaluator` 每 250 步跑 hellaswag。另一个高级用法：[model_merger.py:L312-L322](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/model_merger.py#L312-L322) 的模型合并回调直接复用 `perform_eval(prefix="eval/merged")`，让合并后的模型用**不同前缀**记指标、与正常 eval 并列可比——`prefix` 参数就是为这种复用设计的。
 
 #### 4.4.4 代码实践
 
@@ -421,7 +421,7 @@ python src/examples/llm/train.py my-eval-demo --dry-run
 
 在打印出的配置树中找到 `trainer.callbacks` 节点下的 `lm_evaluator` 与 `downstream_evaluator`，对照源码逐字段确认：`eval_interval=250`、`eval_duration` 的序列化形态、`eval_dataset.metadata` 里的 `[{'label': 'c4-validation'}]`。
 
-**需要观察的现象**：配置树中能看到两个评测回调的完整字段；dry-run 在 `prepare_training_environment()` 之前直接返回（[examples/llm/train.py:L319-L321](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/examples/llm/train.py#L319-L321)），所以不需要下载数据、不需要 GPU。可再试 `--model-factory=olmo2_14M --sequence-length=1024` 观察配置联动变化。
+**需要观察的现象**：配置树中能看到两个评测回调的完整字段；dry-run 在 `prepare_training_environment()` 之前直接返回（[examples/llm/train.py:L319-L321](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/examples/llm/train.py#L319-L321)），所以不需要下载数据、不需要 GPU。可再试 `--model-factory=olmo2_14M --sequence-length=1024` 观察配置联动变化。
 
 **预期结果**：如上；`downstream_evaluator` 的 `tasks=['hellaswag']` 出现在配置里。若想真实运行 downstream 部分，需要安装可选依赖 `olmo_eval`（待本地验证其在当前环境的可安装性）。
 
@@ -564,5 +564,5 @@ python src/examples/llm/train.py my-eval-demo --dry-run
 ## 7. 下一步学习建议
 
 - **u8-l2（生成与 Chat）**：本讲的评测都停留在「给序列打分」；下一讲进入 `generate/` 包，看模型如何自回归地生成文本、采样参数如何影响输出，那是评测生成能力的另一面。
-- **继续阅读源码**：对照官方脚本中评测的实际用法——[src/scripts/official/OLMo3/OLMo-3-1025-7B-pretrain-1.py](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/scripts/official/OLMo3/OLMo-3-1025-7B-pretrain-1.py) 里 `LMEvaluatorCallbackConfig` 与 `DownstreamEvaluatorCallbackConfig`（含 `TASK_GROUPS` 的选用）如何组合进真实配方；以及 [src/olmo_core/train/callbacks/model_merger.py](https://github.com/allenai/OLMo-core/blob/704625ad94a7c8bc93f9bea7a0b865b9a0c3d44e/src/olmo_core/train/callbacks/model_merger.py) 如何以 `prefix` 复用 `perform_eval`。
+- **继续阅读源码**：对照官方脚本中评测的实际用法——[src/scripts/official/OLMo3/OLMo-3-1025-7B-pretrain-1.py](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/scripts/official/OLMo3/OLMo-3-1025-7B-pretrain-1.py) 里 `LMEvaluatorCallbackConfig` 与 `DownstreamEvaluatorCallbackConfig`（含 `TASK_GROUPS` 的选用）如何组合进真实配方；以及 [src/olmo_core/train/callbacks/model_merger.py](https://github.com/allenai/OLMo-core/blob/adeccd3654097d6b8541f65fce5de53b68551c95/src/olmo_core/train/callbacks/model_merger.py) 如何以 `prefix` 复用 `perform_eval`。
 - **动手方向**：写一个自定义 `Evaluator`（例如统计「模型对第 1 个 token 与最后 1 个 token 的 loss 差」），挂进 `EvaluatorCallback` 跑通——它只需要实现三个方法，这是检验你是否真正理解本讲协议的最好方式。
