@@ -4,363 +4,315 @@
 
 学完本讲，你应该能够：
 
-1. 说出 `scripts/train.py` 从命令行敲下回车到 `trainer.fit()` 开始训练之间，入口脚本按顺序做了哪些事。
-2. 掌握两种启动方式：多卡 `torchrun` 与 Mac/单机 `python` 直启，并理解脚本如何根据硬件自动选择后端（nccl/gloo）与分布式策略（ddp/fsdp/single）。
-3. 理解命令行 `--setting=value`、`--setting.sub=value` 的覆盖机制：`clean_opt` 如何清洗参数、`BaseConfig.load` 如何用 OmegaConf dotlist 合并覆盖 YAML。
-4. 对照 `configs/tiny/OLMo-20M.yaml` 的每个配置段（model/optimizer/scheduler/data/evaluators……），说出它被 `main()` 中哪一段代码消费。
-5. 知道 `--dry_run=true` 到底跳过了什么、没跳过什么——这是排查「训练入口卡在哪一步」的关键。
-
-本讲是整个学习路线第一次「真正按下运行键」。跑没跑通不要紧，重点是：通过一次真实（或失败的）运行，把入口流程在脑子里走一遍。
+1. 用两种方式启动 OLMo 训练：多 GPU 集群上的 `torchrun`，以及 Mac（MPS）/纯 CPU 单机上的 `python` 直启。
+2. 说清楚一条命令行参数（如 `--model.n_layers=2`）从「字符串」变成「配置对象字段」的完整链路。
+3. 对照 `configs/tiny/OLMo-20M.yaml` 说出 `model` / `optimizer` / `scheduler` / `data` / `evaluators` 等每个配置段的作用，并指出它们在 `scripts/train.py` 的 `main()` 中被哪一步代码消费。
+4. 理解 `--dry_run=true` 的价值：不真正训练，也能把整条「装配流水线」走一遍。
 
 ## 2. 前置知识
 
-### 2.1 训练入口脚本是什么
+本讲需要一点分布式训练的基本概念，我们用最通俗的方式先补齐。
 
-大型项目的训练代码通常不直接从库调用，而是提供一个「入口脚本」：它负责解析命令行、初始化运行环境、把配置变成一个个具体对象（模型、数据加载器、优化器），最后才把控制权交给训练循环。OLMo 的入口脚本是 `scripts/train.py`，文件第一行就写明它的设计意图——[scripts/train.py:L1](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L1)：
-
-```python
-"""Run this script with 'torchrun'."""
-```
-
-### 2.2 torchrun 与分布式基础概念
-
-- **torchrun**：PyTorch 官方的分布式启动器。`torchrun --nproc_per_node=8 scripts/train.py ...` 会在本机启动 8 个 Python 进程，每个进程运行同一份脚本，并自动设置 `RANK`、`WORLD_SIZE`、`LOCAL_RANK`、`MASTER_ADDR`、`MASTER_PORT` 等环境变量。
-- **rank / world_size**：rank 是进程在全局的编号（0 到 world_size−1），world_size 是参与训练的进程总数。
-- **进程组（process group）**：多个 rank 之间通信的底层通道。初始化用 `torch.distributed.init_process_group`，需要一个**通信后端**：
-  - `nccl`：NVIDIA GPU 专用，性能最好；
-  - `gloo`：CPU / MPS（Apple 芯片）可用的通用后端。
-- **barrier（栅栏）**：所有 rank 都到达同一位置才继续，用于同步节奏。
-
-### 2.3 配置文件与命令行覆盖
-
-OLMo 用 YAML 描述一次训练的全部超参数（模型多大、数据在哪、学习率多少）。但改一个超参数就复制一份几百行的 YAML 太浪费，所以入口支持命令行覆盖（见 [README.md:L73-L81](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/README.md#L73-L81)）：
-
-```bash
-torchrun --nproc_per_node=8 scripts/train.py {path_to_train_config} \
-  --setting1=value \
-  --setting2=value \
-  --setting3.subsetting1=value
-```
-
-`--setting3.subsetting1=value` 里的点号表示「嵌套字段」，底层由 OmegaConf 的 dotlist 机制解析（本讲 4.3 会精读）。
-
-### 2.4 dry run（空跑）是什么
-
-`dry_run=true` 表示「把一切准备工作做完，但不真正开始训练」。注意：它跳过的是**保存与训练**，而数据下载、模型构建这些重活**照做**——这正是本讲实践任务要观察的核心现象。
+- **多卡训练 = 多个进程**。用 8 张 GPU 训练时，PyTorch 会启动 8 个独立的 Python 进程，每个进程负责一张卡。这 8 个进程需要互相通信（比如同步梯度），这套通信机制叫做**进程组**（process group）。
+- **rank / world_size / local rank**：
+  - `rank`：进程的全局编号（0 到 world_size-1）。习惯上 rank 0 是「主进程」，负责写文件、打日志。
+  - `world_size`：进程总数（通常等于 GPU 总数）。
+  - `local_rank`：进程在单台机器内的编号（一台 8 卡机器上，local_rank 是 0~7）。
+- **通信后端 NCCL 与 gloo**：NCCL 是 NVIDIA GPU 专用的通信库，速度快但只支持 NVIDIA 卡；gloo 是通用后端，CPU 和 Apple 芯片也能用。OLMo 会根据硬件自动选择。
+- **torchrun**：PyTorch 官方的分布式启动器。它负责在每张卡上拉起一个进程，并自动注入 `RANK`、`WORLD_SIZE`、`MASTER_ADDR`、`MASTER_PORT` 等环境变量，让各进程能互相找到彼此。
+- **MPS**：Metal Performance Shaders，Apple 芯片上的 GPU 加速后端。PyTorch 2.5 起，OLMo 在 Mac 上可以用 MPS 训练。
+- **dotlist**：OmegaConf 库（一个配置管理库）的一种参数格式，形如 `model.n_layers=2` 的字符串列表，用「点」表达嵌套层级，用来在加载 YAML 之后追加覆盖。
+- **dry run（演练）**：来自航天术语——不点火，但把发射流程从头到尾走一遍。OLMo 的 `dry_run` 配置项就是这个含义：完成所有组件的构建与自检，只跳过真正的训练循环。
 
 ## 3. 本讲源码地图
 
-| 文件 | 作用 | 本讲关注点 |
-| --- | --- | --- |
-| `scripts/train.py` | 训练总入口 | `__main__` 引导流程（L382-436）与 `main(cfg)`（L54-379） |
-| `configs/tiny/OLMo-20M.yaml` | 官方 tiny 训练配置（约 20M 参数的小模型） | 各配置段的含义与消费位置 |
-| `README.md` | 项目说明 | 官方给出的 torchrun / Mac 启动命令 |
-| `olmo/config.py` | 配置基类与 `TrainConfig` | `BaseConfig.load` 如何合并 YAML 与命令行覆盖（L128-148） |
-| `olmo/util.py` | 通用工具 | `clean_opt` 清洗命令行参数（L214-219） |
-| `scripts/prepare_memmap_dataset.py` | 数据准备脚本（下下讲主角） | 本讲综合实践借它的自测命令生成本地 `.npy` |
+| 文件 | 作用 |
+| --- | --- |
+| [scripts/train.py](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py) | 训练总入口：初始化进程组、加载配置、按顺序装配所有组件，最后调用 `trainer.fit()` |
+| [configs/tiny/OLMo-20M.yaml](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml) | 20M 参数小模型的官方完整训练配置，本讲的解剖样本 |
+| [README.md](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/README.md) | 官方复现说明，给出 `torchrun` 与 Mac 两种启动命令 |
+| [olmo/config.py](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/config.py) | `BaseConfig.load`：YAML 加载与 dotlist 覆盖合并的实现 |
+| [olmo/util.py](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/util.py) | `clean_opt`（命令行参数清洗）、`prepare_cli_environment`（日志环境准备） |
+| [olmo/train.py](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/train.py) | `Trainer` 类，本讲只看它在入口中的组装与调用点，主循环留到单元 4 |
+| [olmo/data/memmap_dataset.py](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/data/memmap_dataset.py) | 内存映射数据集，理解「S3 数据什么时候被访问」的关键 |
 
 ## 4. 核心概念与源码讲解
 
-### 4.1 训练入口：scripts/train.py 的两段式结构
+### 4.1 训练入口：main(cfg) 是一条装配流水线
 
 #### 4.1.1 概念说明
 
-`scripts/train.py` 分成两段：
+`scripts/train.py` 只做一件事：**把一份配置（`TrainConfig`）变成一次训练**。
 
-1. **引导段（`__main__` 块）**：解析命令行、初始化分布式进程组、根据硬件**改写配置**（设备与分布式策略）。
-2. **主流程段（`main(cfg)` 函数）**：拿到一份「已适配本机」的配置，按固定顺序组装所有组件并启动训练。
+把 `main(cfg)` 想象成一条装配流水线：配置文件是「物料清单」，流水线按固定顺序把数据加载器、模型、优化器、调度器、评估器一个个装配到位，最后交给 `Trainer` 这个「总装车间」去跑。
 
-这种拆分的好处：`main(cfg)` 只依赖一个 `TrainConfig` 对象，测试或二次开发时可以绕过命令行直接调用它；而所有「环境差异」（GPU 还是 Mac、几个进程）都被隔离在引导段。
+为什么顺序是固定的？因为组件之间有严格的依赖关系：
+
+- dataloader 需要知道每个进程分到多少 batch（由 world_size 推导）；
+- 优化器需要模型参数已经初始化完成；
+- `Trainer` 需要前面所有组件。
+
+另外别忘了（前置知识里讲的）：多卡训练时这条流水线在**每个进程里各跑一遍**，所以关键节点上有 `barrier()`（内部调用 `torch.distributed.barrier()`）让所有进程等齐再走下一步，避免竞态——比如 rank 0 还在写配置文件时，其他进程已经开始读它了。
 
 #### 4.1.2 核心流程
 
-引导段的决策树：
+`main(cfg)` 的执行步骤总览（后续实践要用日志对照这些编号）：
 
-```text
-python / torchrun 启动 scripts/train.py
-        │
-        ├─ 设置多进程启动方式为 spawn
-        │
-        ├─ 有 CUDA？── 是 ──> init_process_group(backend="nccl")   # GPU 集群路径
-        ├─ 有 MPS？ ── 是 ──> 补设 RANK/WORLD_SIZE/MASTER_ADDR/MASTER_PORT
-        │                      init_process_group(backend="gloo")  # Mac 路径
-        └─ 都没有 ───        init_process_group(backend="gloo")  # CPU 路径
-        │
-        ├─ prepare_cli_environment()   # 日志、异常钩子、警告过滤
-        ├─ add_cached_path_clients()   # 注册 Weka 等远端存储客户端
-        │
-        ├─ sys.argv[1] = YAML 路径，sys.argv[2:] = 覆盖参数
-        ├─ cfg = TrainConfig.load(yaml_path, [clean_opt(s) for s in 覆盖参数])
-        │
-        ├─ MPS 设备？ ──> cfg.model.init_device="mps"; cfg.distributed_strategy="single"
-        ├─ CPU 设备？ ──> cfg.model.init_device="cpu"; cfg.distributed_strategy="single"
-        └─ main(cfg)
 ```
-
-`main(cfg)` 的主线（本讲先建立骨架，各组件内部留到后续单元）：
-
-```text
-校验 run_name → 选设备(cuda/mps/cpu) → 配置补全(批大小/梯度累积)
-→ rank0 保存 config.yaml → 可选 wandb.init → 固定随机种子
-→ build_train_dataloader → build_evaluators → 构建 OLMo 模型
-→ 可选 torch.compile → 激活检查点 → 按 ddp/fsdp/single 包装模型
-→ build_optimizer + build_scheduler → 组装 Trainer
-→ （可选）自动寻找最新 checkpoint / 保存 pre-train checkpoint
-→ 非 dry_run ? trainer.fit() : 打印 "Dry run complete"
+main(cfg):                                     # scripts/train.py:54
+    ①  校验 run_name 必填                        :56-57
+    ②  barrier()，各进程对齐                     :67
+    ③  选择设备：cuda / mps / cpu                :69-77
+    ④  补全配置：每卡 batch、梯度累积数           :79-83
+    ⑤  rank 0 把配置保存到 save_folder/config.yaml
+       （dry_run 时跳过；已存在则需 save_overwrite）:94-108
+    ⑥  初始化 W&B 监控（如配置）                 :112-124
+    ⑦  设置随机种子                              :128-129
+    ⑧  构建训练 dataloader                       :131-132
+    ⑨  构建评估器 evaluators                     :134-135
+    ⑩  构建模型 OLMo(cfg.model) → 可选 torch.compile
+       → 激活检查点                              :138-152
+    ⑪  按分布式策略包装：DDP / FSDP / Single      :154-226
+    ⑫  构建优化器与学习率调度器                   :236-238
+    ⑬  组装 Trainer（含全部组件）                 :249-261
+    ⑭  （可选）try_load_latest_save 自动续训      :262-298
+    ⑮  训练前 checkpoint 自检：先存一次再读一次
+       （dry_run 时跳过）                        :300-344
+    ⑯  （可选）从 load_path 恢复                 :351-367
+    ⑰  dry_run=false → trainer.fit() 开始训练
+       dry_run=true  → 只打印 "Dry run complete"  :374-379
 ```
 
 #### 4.1.3 源码精读
 
-**引导段：按硬件初始化进程组。** 见 [scripts/train.py:L382-L436](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L382-L436)。三个分支的关键差异：
+**(1) 入口签名与 run_name 校验。** `run_name` 是这次运行的唯一标识，checkpoint、日志、W&B 记录都会挂在它名下，所以必须是第一道检查：
 
-- CUDA 分支用 `nccl` 后端、30 分钟超时，并显式传入 `device_id` 防止 0 号卡被无谓占用（[L388-L399](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L388-L399)）：
-  ```python
-  dist.init_process_group(
-      backend="nccl", timeout=timedelta(minutes=30), device_id=torch.device(device_as_string)
-  )
-  ```
-- MPS 分支在**没有** `RANK` 等环境变量时手动补齐默认值，再用 `gloo` 后端（[L400-L409](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L400-L409)）。这就是 README 敢让 Mac 用户直接 `python scripts/train.py ...` 的原因——脚本自己补齐了 torchrun 本会注入的环境变量。
-- CPU 分支同样用 `gloo`（[L411-L412](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L411-L412)）。
+[scripts/train.py:54-57](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L54-L57) —— `main(cfg)` 的开头：若 `cfg.run_name` 为空立即抛出 `OLMoConfigurationError("--run_name is required")`。
 
-**引导段：加载配置并按设备改写。** 见 [L421-L436](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L421-L436)：
+**(2) 设备选择。** 优先 CUDA，其次 Apple MPS，最后退回 CPU：
 
-```python
-yaml_path, args_list = sys.argv[1], sys.argv[2:]
-cfg = TrainConfig.load(yaml_path, [clean_opt(s) for s in args_list])
-if torch.backends.mps.is_available():
-    cfg.model.init_device = "mps"
-    cfg.distributed_strategy = "single"
-if not torch.cuda.is_available() and not torch.backends.mps.is_available():
-    cfg.model.init_device = "cpu"
-    cfg.distributed_strategy = "single"
-main(cfg)
-```
+[scripts/train.py:69-77](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L69-L77) —— 按硬件可用性把 `device` 设为 `cuda` / `mps` / `cpu`。注意 CUDA 分支还会调用 `torch.cuda.set_device(f"cuda:{get_local_rank()}")`，把当前进程绑定到对应的卡。
 
-注意 tiny 配置里写的是 `init_device: cuda`、`distributed_strategy: ddp`，但在 Mac/CPU 上运行时**这两项会被这里强制改写**为 `mps`/`cpu` + `single`。所以「tiny 配置在我的笔记本上怎么也能跑」的答案就在这 6 行。
+**(3) 配置补全——本段是「YAML 数字」变成「每卡实际数字」的地方。** YAML 里写的是**全局** batch（`global_train_batch_size`），而单卡程序只知道自己的份额，这里做换算：
 
-**main()：配置补全——从全局批大小推导每卡批大小与梯度累积。** 见 [L79-L83](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L79-L83)：
+[scripts/train.py:79-83](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L79-L83) —— 做两件事：把 `cfg.precision` 同步进 `cfg.model.precision`；计算
 
-```python
-cfg.model.precision = cfg.precision
-cfg.device_train_batch_size = cfg.global_train_batch_size // get_world_size()
-cfg.device_train_grad_accum = cfg.device_train_batch_size // cfg.device_train_microbatch_size
-```
+\[ \text{device\_train\_batch\_size} = \frac{\text{global\_train\_batch\_size}}{\text{world\_size}} \]
 
-以 tiny 配置为例：`global_train_batch_size=1024`、`device_train_microbatch_size=16`。在 8 卡（world_size=8）下每卡批大小 = 1024/8 = 128，梯度累积 = 128/16 = 8；而在 Mac/CPU 单进程（world_size=1）下变成 1024/16 = **64 次梯度累积**——同一个配置在不同规模机器上自动伸缩。
+再由每卡 batch 除以**微批次**大小得到梯度累积步数：
 
-**main()：组件组装的主线。** 以下每个环节都对应一行关键代码：
+\[ \text{device\_train\_grad\_accum} = \frac{\text{device\_train\_batch\_size}}{\text{device\_train\_microbatch\_size}} \]
 
-| 步骤 | 代码位置 | 说明 |
-| --- | --- | --- |
-| 校验 run_name | [L56-L58](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L56-L58) | `run_name` 为空直接抛 `OLMoConfigurationError` |
-| 选设备 | [L69-L77](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L69-L77) | cuda → mps → cpu 依次探测 |
-| rank0 保存 config.yaml | [L94-L108](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L94-L108) | `dry_run` 时**不保存**；目录已有旧 config 且未开 `save_overwrite` 会报错 |
-| wandb 初始化 | [L112-L124](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L112-L124) | `cfg.wandb` 非 None 才启动 |
-| 固定种子 | [L128-L129](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L128-L129) | `seed_all(cfg.seed)` |
-| 训练数据加载器 | [L131-L132](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L131-L132) | `build_train_dataloader(cfg)` |
-| 评估器 | [L134-L135](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L134-L135) | `build_evaluators(cfg, device)` |
-| 构建模型 | [L138-L143](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L138-L143) | `OLMo(cfg.model)`，并打印总参数量/非嵌入参数量 |
-| 分布式包装 | [L154-L226](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L154-L226) | ddp / fsdp / single 三分支 |
-| 优化器与调度器 | [L236-L238](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L236-L238) | `build_optimizer` + `build_scheduler` |
-| 组装 Trainer | [L249-L261](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L249-L261) | 所有组件注入 `Trainer(...)` |
-| pre-train 检查点 | [L300-L344](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L300-L344) | 训练前先存一个 checkpoint 再读回来，提前暴露磁盘/权限问题 |
-| 训练/空跑分叉 | [L374-L379](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L374-L379) | `if not cfg.dry_run: trainer.fit() else: log.info("Dry run complete")` |
+以 tiny 配置为例：`global_train_batch_size=1024`，8 卡时每卡 \(1024 / 8 = 128\)，微批次 16，则梯度累积 \(128 / 16 = 8\)——即一个完整 step 由 8 次小 batch 的前后向叠加而成（细节在单元 4 展开）。而在单机 CPU 上运行时，每卡 batch 会变成 \(1024 / 1 = 1024\)，累积 64 次。
 
-**single 分支长什么样。** Mac/CPU 上实际走的是 [L221-L226](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L221-L226)：模型 `.to(device)` 后包一层 `SingleAccelerator`——它只是让后续代码可以用统一接口（`dist_model`）对待单机与分布式模型，不做任何并行。
+**(4) 保存配置文件（rank 0 专属）。** 把生效的完整配置写进 `save_folder/config.yaml`，让每次训练可以被精确复现：
+
+[scripts/train.py:94-108](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L94-L108) —— 只在 rank 0 执行：`dry_run` 时跳过保存；目标文件已存在且未开 `save_overwrite` 时抛错并提示 `use --save_overwrite to overwrite`。另一个细节在 [scripts/train.py:95-98](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L95-L98)：只有当 `data.paths` 少于 50 个时才把配置全文打印到日志——tiny 配置有上千个数据路径，所以你**不会**在日志里看到配置全文。
+
+**(5) W&B 监控。** [scripts/train.py:112-124](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L112-L124) —— 若 `cfg.wandb` 非空就调用 `wandb.init`，把配置（排除 wandb 段自身）作为初始参数上传。tiny 配置指定了 `project: olmo-tiny`。
+
+**(6) 种子、dataloader 与评估器。**
+
+[scripts/train.py:128-135](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L128-L135) —— `seed_all(cfg.seed)` 固定所有随机源保证可复现；接着 `build_train_dataloader(cfg)` 用 `cfg.data` 构建训练数据流，`build_evaluators(cfg, device)` 用 `cfg.evaluators` 构建评估器。**这是远端 S3 数据第一次被实际访问的地方**（见模块 4.2 的 data 段）。
+
+**(7) 模型构建。**
+
+[scripts/train.py:138-152](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L138-L152) —— `OLMo(cfg.model)` 按 `model` 配置段构建模型，随后打印总参数量与非嵌入参数量（tiny 约 2000 万）；若 `cfg.compile` 非空则逐 block 调用 `torch.compile`（要求 `block_group_size=1`）；再调用 `set_activation_checkpointing` 设置激活检查点策略（显存换计算）。
+
+**(8) 分布式包装。** [scripts/train.py:154-226](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L154-L226) —— 按 `cfg.distributed_strategy` 三选一：DDP（[154-169 行](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L154-L169)，数据并行、梯度全量同步）、FSDP（[170-220 行](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L170-L220)，参数也切片到各卡）、`SingleAccelerator`（[221-226 行](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L221-L226)，单机训练的极简包装）。本讲只需知道「模型在这里被包了一层」，三种策略的取舍留给单元 5。
+
+**(9) 优化器与调度器。** [scripts/train.py:236-238](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L236-L238) —— `build_optimizer(cfg, dist_model)` 读 `cfg.optimizer` 段，`build_scheduler(cfg)` 读 `cfg.scheduler` 段。
+
+**(10) 组装 Trainer。**
+
+[scripts/train.py:249-261](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L249-L261) —— 前面所有组件在这里汇聚成一个 `Trainer` 对象（`with` 语法保证结束时清理资源）。此后入口只负责「什么时候开始训练、从哪恢复训练」。
+
+**(11) 训练前 checkpoint 自检。**
+
+[scripts/train.py:300-344](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L300-L344) —— 非 dry_run 且没有 load_path 时，先保存一个「训练前 checkpoint」再立即恢复一次，提前验证保存链路（磁盘空间、权限）没问题——跑了几周训练却在保存时崩溃，是最不能接受的失败方式。
+
+**(12) 收尾：fit 还是 dry run。**
+
+[scripts/train.py:374-379](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L374-L379) —— `dry_run=false` 时调用 `trainer.fit()` 进入训练主循环（`Trainer.fit` 定义在 [olmo/train.py:1109](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/train.py#L1109)）；`dry_run=true` 时打印 `"Dry run complete"` 后直接结束。
 
 #### 4.1.4 代码实践
 
-**实践 A：给 main() 的执行步骤排序（纯源码阅读，一定能完成）。**
+**实践目标**：不真正训练，用 `--dry_run=true` 把整条装配线在本地走一遍，并把每条日志对应到 4.1.2 的步骤编号。
 
-1. **实践目标**：不看任何资料，仅凭阅读 [scripts/train.py:L54-L379](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L54-L379)，写（画）出 `main(cfg)` 从进入函数到 `trainer.fit()` 的完整步骤清单。
-2. **操作步骤**：
-   1. 打开 `scripts/train.py`，从第 54 行开始逐段向下读，遇到函数调用（如 `build_train_dataloader`）先不进入，只记下它在第几行、做什么；
-   2. 把每个步骤记为「行号 + 一句话」，格式如 `L132 build_train_dataloader(cfg)：构建训练数据迭代器`；
-   3. 目标是至少列出 15 个步骤。
-3. **需要观察的现象**：`main()` 里所有「跨 rank 协作」的代码（如 `barrier()`、`get_global_rank() == 0` 的判断）出现的位置。
-4. **预期结果**：得到一份与 4.1.2 流程图对应的清单；能回答「wandb.init 在数据加载之前还是之后」（答案：之前，L112 早于 L132）。
+**操作步骤**：
 
-**实践 B：dry run 试跑（可选，取决于网络环境）。**
+1. 进入仓库根目录，确认已完成 u1-l1 的安装（`pip install -e .[all]`）。
+2. 执行：
 
-1. **实践目标**：体验一次（可能失败的）真实启动，并精确定位失败发生在入口流程的哪一步。
-2. **操作步骤**：
-   1. Mac（M 系列，PyTorch ≥ 2.5）直接运行：
-      ```bash
-      python scripts/train.py configs/tiny/OLMo-20M.yaml --dry_run=true --save_overwrite=true --wandb=null
-      ```
-   2. 纯 CPU 的 Linux 机器上建议用 torchrun 单进程启动（由 torchrun 注入 `RANK` 等环境变量）：
-      ```bash
-      torchrun --standalone --nproc_per_node=1 scripts/train.py configs/tiny/OLMo-20M.yaml \
-        --dry_run=true --save_overwrite=true --wandb=null
-      ```
-   3. 参数说明：`--dry_run=true` 只做准备工作不训练；`--save_overwrite=true` 允许覆盖已有输出目录；`--wandb=null` 跳过 W&B 登录（不加它，未登录 wandb 时会在数据下载之前就卡在 L112-124 的 `wandb.init`）。
-3. **需要观察的现象**：日志依次打印到哪一条为止。tiny 配置的 `data.paths` 指向 `s3://ai2-llm/...` 的远端 `.npy`（见 [configs/tiny/OLMo-20M.yaml:L218-L221](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml#L218-L221)），README 也提醒数据是流式拉取的（[README.md:L83-L85](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/README.md#L83-L85)）。
-4. **预期结果**：
-   - 若网络与权限正常：日志走完「配置打印 → 构建数据加载器（开始拉 S3 数据）→ 构建评估器 → Building model... → 打印参数量」，最后出现 `Dry run complete`；
-   - 若 S3 不可达/无权限：报错应发生在 **L132 `build_train_dataloader(cfg)`** 这一步（即「Construct data loader」处），因为 `dry_run` 只跳过保存（L99、L300）与训练（L374），**不跳过数据下载**。请把你的报错栈顶所在行号记录下来，与该结论对照。
-   - 具体下载行为与耗时依赖网络环境，**待本地验证**。
+   ```bash
+   python scripts/train.py configs/tiny/OLMo-20M.yaml --dry_run=true --save_overwrite=true
+   ```
+
+   （若本机没有配置 W&B 账号，可在命令末尾追加 ` --wandb=null` 跳过第 ⑥ 步的监控初始化。）
+
+3. 把终端里出现的每一条日志（`log.info` 输出）抄下来，标注它对应 4.1.2 的第几步。
+
+**需要观察的现象**：日志应大致按以下顺序出现（CPU 机器上）：
+
+- `Multiprocessing start method set to 'spawn'`
+- `Process group initialized`、`CLI environment prepared`（这两条在 `main()` 之前打印，见 4.3）
+- `Device is CPU. Updating config...`（配置被自动改写，见 4.3）
+- `Building model...`、`Total number of parameters: ...`
+- 模型结构打印（`log.info(dist_model)`）
+- `Dry run complete`
+
+**预期结果**：能列出 5 条以上日志与步骤编号的对应关系。注意 `dry_run=true` 时**不会**出现 `Saving config to ...`、`Saving pre-train checkpoint...`、`Starting training...`——因为第 ⑤ ⑮ ⑰ 步都被跳过了；但第 ⑧ ⑨ ⑩ ⑪ ⑫ ⑬ 步仍然会真实执行。
+
+**待本地验证**：你的机器上流程能走多远取决于环境。典型情况见 5. 综合实践中的「三种结局」分析。
 
 #### 4.1.5 小练习与答案
 
-**练习 1**：为什么 `main()` 里在 L67、L110、L126 多次出现 `barrier()`？如果去掉会发生什么？
+**练习 1**：`main()` 为什么要多次调用 `barrier()`？去掉会怎样？
 
-**参考答案**：`barrier()` 让所有 rank 在此同步。这些栅栏通常放在「rank 0 做独占操作（写 config.yaml、初始化 wandb 目录）」的前后，确保其他 rank 等它完成再继续，避免「非 0 进程先去读一个还没写好的文件/目录」。去掉后可能出现竞态：例如某 rank 在 rank0 创建 `wandb` 目录之前就往里写东西而报错。
+**答案**：`barrier()` 内部调用 `torch.distributed.barrier()`（见 [olmo/torch_util.py:101-103](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/torch_util.py#L101-L103)），让所有进程在此等待，直到全部到齐。去掉后可能出现竞态：rank 0 还在写 `config.yaml`，别的进程已经越过后面的步骤去读它，读到半截文件。
 
-**练习 2**：tiny 配置写的是 `distributed_strategy: ddp`，为什么在 Mac 上运行时不会真的走 DDP 包装？
+**练习 2**：`dry_run=true` 时，以下哪些步骤会被跳过？A. 保存 config.yaml；B. 构建 dataloader；C. 训练前 checkpoint 自检；D. 调用 trainer.fit()。
 
-**参考答案**：引导段在加载配置后检测到 MPS 设备，直接改写 `cfg.distributed_strategy = "single"`、`cfg.model.init_device = "mps"`（[L427-L430](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L427-L430)），CPU 同理（[L432-L435](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L432-L435)）。因此 `main()` 中 L154 的 DDP 分支不会命中，走的是 L221 的 `SingleAccelerator` 分支。
+**答案**：A、C、D 被跳过（分别由 [train.py:99](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L99)、[train.py:300](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L300)、[train.py:374](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L374) 的 `if not cfg.dry_run` 守卫控制）；B 照常执行——这正是 dry run 的意义，用最小的代价验证「所有组件能否构建成功」。
 
-**练习 3**：L300-344 训练开始前先保存一个 checkpoint 又马上恢复它，为什么多此一举？
+**练习 3**：tiny 配置 `global_train_batch_size=1024`、`device_train_microbatch_size=16`，在 4 卡机器上每卡 batch 和梯度累积分别是多少？
 
-**参考答案**：这是「预检」：提前验证保存路径可写、磁盘空间足够、序列化/反序列化没问题。如果保存检查点都会失败，那么训练几小时后第一次保存时才发现就损失惨重了。这是长周期分布式训练里典型的 fail-fast（尽早失败）设计。
+**答案**：每卡 batch \(= 1024 / 4 = 256\)；梯度累积 \(= 256 / 16 = 16\)。换算发生在 [scripts/train.py:81-83](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L81-L83)。
 
-### 4.2 tiny 配置：OLMo-20M.yaml 逐段导读
+### 4.2 tiny 配置：解剖一份完整的训练配置
 
 #### 4.2.1 概念说明
 
-`configs/tiny/` 下是官方提供的「玩具规模」配置，用来在单机上复现完整训练流程。`OLMo-20M.yaml` 描述的是一个约 2000 万参数的 decoder-only Transformer（作为对比，官方 OLMo-2 1B 配置是它的 50 倍、7B 是 350 倍）。tiny 配置的价值不在模型本身，而在于：
+[configs/tiny/OLMo-20M.yaml](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml) 是官方用来训练 OLMo-20M 小模型的**真实**配置，不是玩具示例。它麻雀虽小五脏俱全：一份训练需要的每个段落都在这里，结构与官方 1B/7B 大模型配置完全同构，只是模型尺寸缩小到 `d_model=256`、`n_layers=8`（约 2000 万参数），单机就能跑。
 
-1. **麻雀虽小五脏俱全**：model/optimizer/scheduler/data/evaluators/wandb 全部段落齐备，是学习配置体系的最佳标本；
-2. **官方真正用它做过训练**：`run_name: OLMo-20M`、`wandb.project: olmo-tiny` 说明它跑过正式的 tiny 实验并上传了 checkpoint；
-3. **单机可启动**：README 的 Mac 示例用的就是它（[README.md:L87-L94](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/README.md#L87-L94)）。
-
-一个需要注意的事实：该文件共 1269 行，其中**约 1000 行是 `data.paths` 列表**——训练数据全是 S3 上的预 tokenize `.npy` 文件。所以「读懂 tiny 配置」的重点是前 220 行。
+学习它的价值在于建立一条心智映射：**配置文件的每个顶层段 = 流水线上的一个组件**。读配置就是在读这次训练的「物料清单」。
 
 #### 4.2.2 核心流程
 
-配置段与消费代码的对应关系（本讲最重要的一张表）：
+配置段 → `main()` 中的消费点 → 最终组件 的映射总表（这是本讲最值得记住的一张表）：
 
-| YAML 段（行号） | 内容摘要 | 被 main() 哪里消费 |
+| YAML 配置段 | main() 中的消费点 | 装配出的组件 |
 | --- | --- | --- |
-| `run_name`/`seed`/`dry_run`（L1-3） | 运行名、随机种子、空跑开关 | L56-58 校验；L129 种子；L99/L300/L374 dry_run 分支 |
-| `wandb`（L5-7） | W&B 项目名 | L112-124 `wandb.init` |
-| `model`（L9-39） | d_model=256、n_heads=8、n_layers=8、rope、swiglu…… | L140 `OLMo(cfg.model)`；L80 精度；L145-152 compile/激活检查点；L158 DDP 设备校验；L174 FSDP wrap 策略 |
-| `ddp`（L41-43） | 梯度同步模式等 | L154-169 DDP 包装 |
-| `compile`（L45） | `null` 表示不编译 | L145-150 |
-| `optimizer`（L47-57） | adamw、lr=6e-4、weight_decay=0.1 | L237 `build_optimizer`；L84-92 废弃字段迁移 |
-| `scheduler`（L59-63） | cosine_with_warmup、t_warmup=5000 | L238 `build_scheduler`；L362-367 BoltOn 重 warmup |
-| `tokenizer`（L65-67） | 内置 GPT-NeoX 词表 | L134-135 `build_evaluators` 内部经 `Tokenizer.from_train_config` 用于下游评估（见 [olmo/eval/__init__.py:L111](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/eval/__init__.py#L111)）；训练数据本身已预 tokenize，无需 tokenizer |
-| `save_folder`/`remote_save_folder`/保存策略（L69-75） | 本地/远端输出目录、unsharded 间隔 | L99-107 存 config；L300-336 pre-train checkpoint 与 checkpoint_type；L262-275 找最新 checkpoint |
-| `load_path`（L77） | 断点续训入口，`null` 表示从头训 | L351-359 |
-| `max_duration`/`stop_at`（L79-80） | 1 个 epoch / 406934 步上限 | `Trainer.fit()` 内部（第 4 单元精讲） |
-| `global_train_batch_size`/`device_train_microbatch_size`（L81-82） | 1024 / 16 | L81-83 推导每卡批大小与梯度累积 |
-| `precision`（L84） | amp_bf16 混合精度 | L80 |
-| `distributed_strategy`（L85） | ddp | L154/L170/L221 三分支选择；引导段按设备改写 |
-| `max_grad_norm`（L89-90） | 1.0 | 训练循环里做梯度裁剪（第 4 单元） |
-| `eval_interval` 等（L92-97） | 每 5000 步评估 | `Trainer` 评估循环（第 4 单元） |
-| `evaluators`（L98-204） | 1 个困惑度 lm 评估 + 约 30 个 downstream 评估 | L134-135 `build_evaluators` |
-| `data`（L206-1269） | 加载器参数 + 上千个 S3 `.npy` 路径 | L131-132 `build_train_dataloader` |
+| `run_name` / `seed` / `dry_run`（1-3 行） | [train.py:56-57](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L56-L57) / [128](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L128) / [99, 374](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L374-L379) | 运行标识、随机种子、是否真训练 |
+| `wandb`（5-7 行） | [train.py:112-124](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L112-L124) | 实验监控 |
+| `model`（9-39 行） | [train.py:140](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L138-L143) 的 `OLMo(cfg.model)` | 模型结构 |
+| `ddp`（41-43 行） | [train.py:154-169](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L154-L169) | DDP 包装参数 |
+| `compile`（45 行） | [train.py:146-150](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L146-L150) | torch.compile 编译选项 |
+| `optimizer`（47-57 行） | [train.py:237](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L236-L238) 的 `build_optimizer` | AdamW 优化器及参数分组 |
+| `scheduler`（59-63 行） | [train.py:238](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L236-L238) 的 `build_scheduler` | cosine 预热学习率调度 |
+| `tokenizer`（65-67 行） | dataloader/评估器构建内部（`Tokenizer.from_train_config`） | 分词器 |
+| `save_folder` / `remote_save_folder` / `save_overwrite` / `save_interval_unsharded`（69-75 行） | [train.py:99-108](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L94-L108) 与 Trainer 保存逻辑 | checkpoint 保存位置与频率 |
+| `load_path`（77 行） | [train.py:351-359](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L351-L359) | 断点续训入口 |
+| `max_duration` / `stop_at` / `global_train_batch_size` / `device_train_microbatch_size`（79-82 行） | 批次换算 [train.py:81-83](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L81-L83)；时长控制进 `Trainer.fit` | 训练时长与批次形状 |
+| `precision` / `distributed_strategy`（84-85 行） | [train.py:80](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L80) / [154-226](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L154-L226) | 混合精度、并行策略 |
+| `max_grad_norm`（89 行） | Trainer 的 train_step（单元 4） | 梯度裁剪 |
+| `speed_monitor` / `gen1_gc_interval`（87、92-93 行） | Trainer 内部 | 吞吐监控、周期性垃圾回收 |
+| `eval_interval` / `eval_subset_num_batches` / `device_eval_batch_size` / `evaluators`（95-205 行） | [train.py:134-135](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L131-L135) 的 `build_evaluators` + Trainer 评估循环 | 困惑度与下游任务评估 |
+| `data`（206 行起） | [train.py:132](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L131-L132) 的 `build_train_dataloader` | 训练数据 |
 
 #### 4.2.3 源码精读
 
-**顶层三行：运行身份。** 见 [configs/tiny/OLMo-20M.yaml:L1-L3](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml#L1-L3)：
+**(1) 元信息。** [configs/tiny/OLMo-20M.yaml:1-7](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml#L1-L7) —— `run_name: OLMo-20M`、`seed: 6198`、`dry_run: false`，以及 wandb 段（`name: ${run_name}` 是 YAML 插值，加载时自动替换成运行名）。
 
-```yaml
-run_name: OLMo-20M
-seed: 6198
-dry_run: false
-```
+**(2) model 段。** [configs/tiny/OLMo-20M.yaml:9-39](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml#L9-L39) —— 定义模型结构：`d_model: 256`（隐藏维度）、`n_heads: 8`、`n_layers: 8`、`mlp_ratio: 8`、`rope: true`（旋转位置编码）、`flash_attention: true`、`block_type: sequential`、`layer_norm_type: rms`、`activation_type: swiglu`、`vocab_size: 50280`（词表 50280，嵌入矩阵 50304——略大于词表是有意为之的硬件对齐设计，单元 3 详讲）。注意 `init_device: cuda`（36 行）——在 Mac/CPU 上运行时它会被入口自动改写，见模块 4.3。
 
-`run_name` 是必需项（main L56 校验），同时被 YAML 内部变量引用——`${run_name}` 插值出现在 wandb 名（L6）和 save_folder（L69）里，这是 OmegaConf 的变量引用语法：改一处 `run_name`，输出目录与监控名同步变。
+**(3) optimizer / scheduler / tokenizer 段。**
 
-**model 段：20M 参数从哪来。** 见 [L9-L39](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml#L9-L39)。决定规模的是四个数：`d_model=256`（隐藏维度）、`n_heads=8`、`n_layers=8`、`mlp_ratio=8`（FFN 放大倍数），加上词表 `vocab_size=50280`。注意两个容易忽略的细节：
+- [configs/tiny/OLMo-20M.yaml:47-57](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml#L47-L57) —— AdamW：`learning_rate: 6.0e-4`、`weight_decay: 0.1`、`betas: [0.9, 0.95]`，以及两个权重衰减分组开关。
+- [configs/tiny/OLMo-20M.yaml:59-63](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml#L59-L63) —— `cosine_with_warmup` 调度：前 5000 步从 `warmup_min_lr` 线性升到 `learning_rate`，之后按余弦曲线衰减到 `learning_rate * alpha_f`（即 10%）。
+- [configs/tiny/OLMo-20M.yaml:65-67](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml#L65-L67) —— 分词器标识：指向 `olmo_data` 包内置的词表文件（u1-l2 介绍过它的分发机制），`truncate_direction: right` 表示超长时从右侧截断。
 
-- `embedding_size: 50304` 与 `vocab_size: 50280` 故意不一致——嵌入矩阵取 64 的倍数（50304 = 50280 向上取整到 64 倍数），对 GPU 张量核心更友好，输出层再裁剪回词表大小。第 3 单元讲模型时会展开。
-- `init_device: cuda`（L36）在 Mac/CPU 上会被引导段覆盖，前文已述。
+**(4) 保存与恢复段。** [configs/tiny/OLMo-20M.yaml:69-77](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml#L69-L77) —— `save_folder` 是本地保存目录；`remote_save_folder` 是 S3 上的备份目录；`save_overwrite: false` 表示不允许覆盖旧运行；`save_interval_unsharded: 5000` 每 5000 步存一份**完整**（非分片）checkpoint；`load_path: null` 本次不从任何 checkpoint 恢复。
 
-**训练时长与批大小。** 见 [L79-L82](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml#L79-L82)：
+**(5) 时长与批次段。** [configs/tiny/OLMo-20M.yaml:79-85](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml#L79-L85) —— `max_duration: 1ep` 表示训练一个 epoch（`max_duration` 也接受纯数字「步数」或 `"4001T"` 式的「token 数」，换算逻辑在 [olmo/train.py:261-279](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/train.py#L261-L279) 的 `max_steps` 属性，单元 4 展开）；`stop_at: 406_934` 是硬性停止步数（字段含义见 [olmo/config.py:1284-1286](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/config.py#L1284-L1286)，`fit()` 里若未设置会默认取 `max_steps + 10`，见 [olmo/train.py:1115-1116](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/train.py#L1115-L1116)）；`precision: amp_bf16` 用 bfloat16 自动混合精度；`distributed_strategy: ddp`。
 
-```yaml
-max_duration: 1ep        # 训 1 个 epoch
-stop_at: 406_934         # 无论数据是否走完，最多这么多步
-global_train_batch_size: 1024
-device_train_microbatch_size: 16
-```
+**(6) evaluators 段。** [configs/tiny/OLMo-20M.yaml:98-125](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml#L98-L125) —— 评估器列表，第一个 `all-small-ppl-validation` 不写 `type` 即默认困惑度（lm）评估，`data.datasets` 里挂了 11 个已 tokenize 好的 `.npy` 验证集；之后是一长串 `type: downstream` 的下游多选题任务（piqa、hellaswag、mmlu 系列等，单元 8 详讲）。配合 [configs/tiny/OLMo-20M.yaml:95-97](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml#L95-L97) 的 `eval_interval: 5000`——每 5000 步跑一轮评估。
 
-`max_duration` 与 `stop_at` 是双保险：数据遍历一遍、或步数达到上限，先到者结束。
-
-**evaluators 段：两类评估。** 见 [L98-L125](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml#L98-L125) 与 [L127-L204](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml#L127-L204)。第一个 evaluator（`all-small-ppl-validation`）没有 `type` 字段，默认是 `lm` 类型——在 11 份验证 `.npy` 上算困惑度；后面一长串显式标了 `type: downstream`（piqa、hellaswag、mmlu 系列等），是下游任务评估。它们全部在 L134-135 被一次性构建。
-
-**data 段：加载参数 + 数据清单。** 段头见 [L206-L217](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml#L206-L217)：`num_workers: 32`（32 个数据加载子进程，单机跑时可用命令行覆盖调小）、`instance_filter`（过滤重复 token 的实例）等；`paths:` 从 [L218](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml#L218) 起一直列到文件末尾，注释里标了每段数据的来源与规模（Gutenberg 图书、PE S2O 论文、Wikipedia、MegaWika、StackExchange、arXiv、数学语料、Flan……），这正是 OLMo「数据全公开」理念的体现。同一个文件出现两次（如 wiki 的 part-0/part-1 在 L252-255 重复列出）是**用重复路径实现上采样**的手法。
+**(7) data 段。** [configs/tiny/OLMo-20M.yaml:206-218](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml#L206-L218) —— `num_workers: 32`、`drop_last: true`、`instance_filter`（按 n-gram 重复度过滤实例），`paths` 从 218 行起列了**约一千个** `.npy` 文件（整个文件 1269 行中大部分是这些路径），全部是 `s3://ai2-llm/...` 形式的远端地址——这正是单机 dry run 会在第 ⑧ 步（`build_train_dataloader`）碰到网络问题的根源。README 也特别提醒大尺度复现时应把数据下载到本地并改写路径（[README.md:83-85](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/README.md#L83-L85)）。
 
 #### 4.2.4 代码实践
 
-1. **实践目标**：亲手完成「配置段 ↔ 消费代码」的映射，建立读任何 OLMo 配置的能力。
-2. **操作步骤**：
-   1. 打开 [configs/tiny/OLMo-20M.yaml:L1-L217](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml#L1-L217)（前 217 行即可，后面全是路径），为每个顶层键标注「被 `scripts/train.py` 第几行消费」；
-   2. 对拿不准的键（如 `tokenizer`、`max_duration`），在仓库里用文本搜索确认它真正的消费者，而不是猜；
-   3. 把结果整理成你自己的表格（可与 4.2.2 的表对照查漏）。
-3. **需要观察的现象**：哪些配置段在 `main()` 里出现多次（如 `save_folder` 同时影响 config 保存、indices 文件、checkpoint 查找），哪些一次都没出现（说明消费在 `Trainer` 或更深处）。
-4. **预期结果**：能独立回答——「我想改输出目录，改哪个键？」（`save_folder`）；「`--data.num_workers=2` 为什么能让单机跑得更稳？」（L131-132 构建的 DataLoader 用它决定子进程数）。
+**实践目标**：验证 4.2.2 映射表中三行「main() 中找不到直接消费点」的配置（`gen1_gc_interval`、`speed_monitor`、`data.instance_filter`），用 Grep 找到它们真正的消费者。
+
+**操作步骤**：
+
+1. 在仓库根目录执行 `grep -rn "gen1_gc_interval" olmo/`（或用编辑器全局搜索），找到它在 `olmo/` 里被读取的位置。
+2. 同样搜索 `speed_monitor` 与 `instance_filter`。
+
+**需要观察的现象**：`gen1_gc_interval` 在训练主循环里被读取（每个 step 按周期触发一次特殊的垃圾回收，缓解显存碎片）；`speed_monitor` 被 `Trainer` 用于统计吞吐；`instance_filter` 在数据集构建时用来按 n-gram 重复度丢弃实例。
+
+**预期结果**：你会得到一个结论——映射表中「main() 消费点」一列只覆盖入口直接读到的字段，其余字段会**原封不动地随 `cfg` 传入下层组件**（`Trainer`、dataloader、数据集），由各组件自行读取。这正是「一份配置贯穿全链路」的设计。
+
+**待本地验证**：若你愿意进一步，可把 `gen1_gc_interval` 临时改成 `null` 对比一次 dry run 的日志差异（该配置只影响训练循环中的 GC 行为，dry run 下差异应当极小）。
 
 #### 4.2.5 小练习与答案
 
-**练习 1**：tiny 配置里 `save_folder: workspace/${run_name}`，`${run_name}` 是什么语法？改 `run_name` 会影响哪些位置？
+**练习 1**：tiny 配置里 `max_duration: 1ep` 和 `stop_at: 406_934` 都与「何时停」有关，它们是什么关系？
 
-**参考答案**：这是 OmegaConf 的变量插值，引用同文件 L1 定义的 `run_name`。它影响：wandb 的 name（L6）、本地保存目录（L69）、远端保存目录（L70）。所以给每次实验换个 `run_name`（例如 `--run_name=my-first-run`）就能避免覆盖旧实验的输出。
+**答案**：`max_duration` 决定「计划训练多久」——`1ep` 会被换算成 `1 × 每个 epoch 的批次数`（见 [olmo/train.py:272-274](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/train.py#L272-L274)），同时它是学习率调度器的时间轴；`stop_at` 是循环里 `global_step >= stop_at` 的硬性退出条件（[olmo/train.py:1332-1333](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/train.py#L1332-L1333)）。两者相当于「课表」和「下课铃」。
 
-**练习 2**：`embedding_size: 50304` 大于 `vocab_size: 50280`，多余的 24 个嵌入行用来做什么？
+**练习 2**：为什么 `device_eval_batch_size` 写成 `${device_train_microbatch_size}` 而不是直接写 16？
 
-**参考答案**：纯粹为了硬件效率：50304 是 64 的倍数，嵌入矩阵和输出投影在这个形状下对 GPU 更友好（对齐）；真正推理时只用前 `vocab_size` 行，多余的行不参与任何 token 的表示。这属于「工程友好性压过语义洁癖」的设计，第 3 单元讲 `OLMo.__init__` 时会看到对应代码。
+**答案**：这是 YAML 插值——引用同一文件中前面定义过的字段值（[configs/tiny/OLMo-20M.yaml:97](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml#L82-L97)）。好处是改一处（训练微批次）评估批次自动跟随，不会出现两边不一致。
 
-**练习 3**：为什么 tiny 配置要配 `stop_at: 406_934` 这种奇怪的数字，而不是整数？
+**练习 3**：`save_folder` 与 `remote_save_folder` 有什么区别？哪个在 dry run 中完全用不到？
 
-**参考答案**：`stop_at` 是从实际训练需求反推出来的步数上限（由 token 预算 ÷ 全局批大小得出），不是拍脑袋的整数。它与 `max_duration: 1ep` 组成双保险：正常情况下 1 个 epoch 先结束；若数据目录被重复上采样导致 epoch 变长，`stop_at` 兜底防止训过头。
+**答案**：`save_folder` 是本地磁盘目录（config.yaml、checkpoint 先写到这里），`remote_save_folder` 是远端 S3 备份目录（[configs/tiny/OLMo-20M.yaml:69-70](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/configs/tiny/OLMo-20M.yaml#L69-L70)）。dry run 既不保存 config 也不保存 checkpoint，所以两个都用不到；但注意 wandb 目录会建在 `save_folder` 下面（[scripts/train.py:114-115](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L112-L115)）。
 
-### 4.3 启动方式：torchrun、python 与命令行覆盖
+### 4.3 启动方式：torchrun、python 与平台自适应
 
 #### 4.3.1 概念说明
 
-OLMo 支持两种启动方式，对应两类硬件（[README.md:L63-L95](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/README.md#L63-L95)）：
+同一份 `scripts/train.py`，两种启动姿势，对应两种硬件场景：
 
-| 方式 | 命令 | 适用环境 | 进程组 |
-| --- | --- | --- | --- |
-| torchrun | `torchrun --nproc_per_node=8 scripts/train.py <config>` | GPU 服务器/集群 | torchrun 拉起 N 个进程并注入环境变量，nccl 后端 |
-| python 直启 | `python scripts/train.py <config>` | Mac（M 系列）等单机 | 脚本自己补默认环境变量，gloo 后端，single 策略 |
+| 启动方式 | 命令 | 适用场景 | 通信后端 | 进程模型 |
+| --- | --- | --- | --- | --- |
+| `torchrun` | `torchrun --nproc_per_node=8 scripts/train.py <config>` | 多 GPU 服务器（NVIDIA） | NCCL | 每卡一个进程，由 torchrun 拉起并注入分布式环境变量 |
+| `python` 直启 | `python scripts/train.py <config>` | Mac（MPS）/ 纯 CPU 单机 | gloo | 单进程，脚本自己补默认环境变量 |
 
-两者最终执行的是同一份 `scripts/train.py`，差异只由「环境变量是否存在 + 硬件探测结果」驱动。
-
-命令行覆盖是第三种「不改文件改行为」的手段：任何 YAML 里的键都能用 `--key=value` 覆盖，嵌套键用点号。
+关键设计：**配置文件不需要为不同硬件改一个字**。`__main__` 块里的设备探测会在加载配置后自动改写两个关键字段——Mac 上把 `model.init_device` 改成 `mps`、`distributed_strategy` 改成 `single`；CPU 上同理改成 `cpu` / `single`。这就是为什么 tiny 配置里明明写着 `init_device: cuda` 和 `distributed_strategy: ddp`，在 Mac 上照样能跑。
 
 #### 4.3.2 核心流程
 
-一条覆盖参数从命令行到生效的完整管线：
+`__main__` 块（配置加载之前的部分）的决策流程：
 
-```text
-命令行: --setting.sub=value
-   │
-   ├─ clean_opt(s)                      # olmo/util.py L214-219
-   │    ├─ 没有 "=" ? 追加 "=True"       # 所以 --save_overwrite 等价 --save_overwrite=true
-   │    ├─ 去掉前导 "-"，"-" 换 "_"      # 所以 --save-overwrite 也合法
-   │    └─ 产出 "setting.sub=value"
-   │
-   └─ TrainConfig.load(yaml, overrides) # olmo/config.py L128-148
-        ├─ schema = structured(TrainConfig)   # 用 dataclass 定义做 schema
-        ├─ raw   = load(yaml)                 # 读入 YAML 文件
-        ├─ conf  = merge(schema, raw)         # YAML 覆盖默认值
-        ├─ conf  = merge(conf, from_dotlist(overrides))  # 命令行再覆盖 YAML
-        └─ to_object(conf) → TrainConfig 实例
 ```
-
-优先级：**命令行 > YAML > dataclass 默认值**。且因为有 schema 校验，写错键名（如 `--run_nmae=x`）会在启动瞬间报 `OLMoConfigurationError`，而不是训练到一半才崩。
+__main__:                                        # scripts/train.py:382
+    设多进程启动方式为 spawn                        :384
+    if 有 CUDA:                                    :388-399
+        set_device(cuda:{local_rank})
+        init_process_group(backend="nccl")        ← torchrun 场景
+    elif 有 MPS:                                   :400-409
+        若缺 RANK/WORLD_SIZE/MASTER_ADDR/MASTER_PORT 则补默认值（单进程）
+        init_process_group(backend="gloo")          ← python 直启场景
+    else（CPU）:                                    :411-412
+        init_process_group(backend="gloo")
+    prepare_cli_environment()                      # 日志/异常钩子环境
+    add_cached_path_clients()                      # 注册 weka 等远端存储协议
+    解析 argv: 第 1 个参数 = YAML 路径，其余 = 覆盖项 :421-426
+    cfg = TrainConfig.load(yaml, [clean_opt(s) for s in 覆盖项])
+    if MPS: cfg.model.init_device="mps"; cfg.distributed_strategy="single" :427-430
+    if CPU: cfg.model.init_device="cpu"; cfg.distributed_strategy="single" :432-435
+    main(cfg)                                      :436
+```
 
 #### 4.3.3 源码精读
 
-**README 的官方启动命令。** GPU 复现训练用 torchrun（[README.md:L63-L69](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/README.md#L63-L69)）：
+**(1) 三个后端分支。**
 
-```bash
-torchrun --nproc_per_node=8 scripts/train.py {path_to_train_config}
-```
+[scripts/train.py:388-412](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L388-L412) —— CUDA 分支用 NCCL 初始化进程组（`torchrun` 已注入环境变量）；MPS 分支用 `os.getenv("RANK")` 检查环境变量是否存在、不存在则补上 `RANK=0`、`WORLD_SIZE=1`、`MASTER_ADDR=0.0.0.0`、`MASTER_PORT=24501`，用 gloo 初始化**单进程**进程组；CPU 分支直接 gloo。这解释了「为什么 Mac 上用 `python` 就够」——脚本自己把单进程分布式环境搭好了，不需要外部启动器。
 
-Mac 直启示例（[README.md:L87-L95](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/README.md#L87-L95)）：
+**(2) 环境准备与参数解析。**
 
-```bash
-python scripts/train.py configs/tiny/OLMo-20M.yaml --save_overwrite
-```
+[scripts/train.py:416-426](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L416-L426) —— `prepare_cli_environment()` 配置日志（默认只让 rank 0 打日志）与异常钩子（实现在 [olmo/util.py:204-211](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/util.py#L204-L211)）；`sys.argv[1]` 必须是 YAML 路径否则抛 `OLMoCliError` 并打印用法；每个覆盖参数先经 `clean_opt` 清洗再交给 `TrainConfig.load`。
 
-注意 `--save_overwrite` **没带值**——能这么写全靠 `clean_opt` 补 `=True`。
+**(3) 平台自适应的配置改写。**
 
-**clean_opt：命令行参数清洗。** 见 [olmo/util.py:L214-L219](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/util.py#L214-L219)：
+[scripts/train.py:427-435](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L427-L435) —— MPS 可用时打印 `Device is MPS. Updating config...` 并改写 `init_device` 与 `distributed_strategy`；CPU 同理。日志里的这两行就是你观察「配置被自动改写」的直接证据。
+
+**(4) 命令行覆盖的两站式链路。**
+
+第一站，参数清洗：[olmo/util.py:214-219](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/util.py#L214-L219) ——
 
 ```python
 def clean_opt(arg: str) -> str:
@@ -371,107 +323,101 @@ def clean_opt(arg: str) -> str:
     return f"{name}={val}"
 ```
 
-只做三件事：补布尔默认值、剥横杠、连字符转下划线。它不解析类型——类型由 OmegaConf 按 schema 解释。
+它做三件事：裸开关（如 `--save_overwrite`）补成 `save_overwrite=True`；剥掉前导 `--`；把名字里的连字符换成下划线（**只动名字，不动值**）。
 
-**BaseConfig.load：三层合并。** 见 [olmo/config.py:L128-L148](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/config.py#L128-L148)，关键三行：
+第二站，dotlist 合并：[olmo/config.py:128-148](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/config.py#L128-L148) —— `BaseConfig.load` 先把 YAML 与结构化 schema 合并（获得类型校验与默认值），再执行 `conf = om.merge(conf, om.from_dotlist(overrides))`，把命令行覆盖逐字段盖上去，最后转回 Python 对象。所以三种写法：`--setting=value`（顶层）、`--setting.subsetting=value`（嵌套）、`--flag`（布尔开关）统一在这一条链路上生效。
 
-```python
-raw = om.load(str(path))                       # L139 读 YAML
-conf = om.merge(schema, raw)                   # L143 YAML 覆盖默认值
-conf = om.merge(conf, om.from_dotlist(overrides))  # L145 命令行覆盖 YAML
-```
+**(5) README 中的官方命令。**
 
-任何 OmegaConf 异常都被转成 `OLMoConfigurationError`（L147-148），给用户统一的报错出口。
-
-**引用入口：引导段第 426 行。** [scripts/train.py:L426](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L426) 把两者串起来：
-
-```python
-cfg = TrainConfig.load(yaml_path, [clean_opt(s) for s in args_list])
-```
+- [README.md:65-69](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/README.md#L65-L69) —— 集群复现命令：`torchrun --nproc_per_node=8 scripts/train.py {path_to_train_config}`。
+- [README.md:76-81](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/README.md#L76-L81) —— 覆盖示例：`--setting1=value --setting2=value --setting3.subsetting1=value`。
+- [README.md:87-95](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/README.md#L87-L95) —— Mac 直启示例 `python scripts/train.py configs/tiny/OLMo-20M.yaml --save_overwrite`，并注明需要 PyTorch 2.5.x。
 
 #### 4.3.4 代码实践
 
-1. **实践目标**：验证覆盖机制的三条规则（优先级、布尔简写、schema 校验），全程不训练。
-2. **操作步骤**：
-   1. 在项目根目录运行（Python 直连配置系统，不启动训练）：
-      ```bash
-      python -c "
-      from olmo.config import TrainConfig
-      cfg = TrainConfig.load('configs/tiny/OLMo-20M.yaml', ['dry_run=true', 'run_name=probe-1'])
-      print('run_name   =', cfg.run_name)
-      print('dry_run    =', cfg.dry_run)
-      print('seed(未覆盖) =', cfg.seed)
-      "
-      ```
-   2. 再故意写错键名，观察报错：
-      ```bash
-      python -c "
-      from olmo.config import TrainConfig
-      TrainConfig.load('configs/tiny/OLMo-20M.yaml', ['run_nmae=typo'])
-      "
-      ```
-3. **需要观察的现象**：第一次运行应输出 `run_name = probe-1`、`dry_run = True`、`seed = 6198`（YAML 原值未被触碰）；第二次运行应立刻抛出 `OLMoConfigurationError`，报错信息会指出未知键。
-4. **预期结果**：三条规则全部命中——命令行值生效、未覆盖的键保持 YAML 值、非法键被 schema 拦截。若你的环境未安装依赖（`pip install -e .[all]` 未执行），会先报 `ModuleNotFoundError`，此时按第 1 讲的安装步骤补齐后再试。（本实践涉及实际运行，具体输出**待本地验证**。）
+**实践目标**：不启动训练，只用纯 Python 验证「命令行覆盖 → 配置对象」链路的每一站。
+
+**操作步骤**：
+
+1. 在仓库根目录新建临时脚本（**示例代码**，非项目自带，建议放在 `/tmp` 下）：
+
+   ```python
+   # /tmp/override_demo.py —— 示例代码
+   from olmo.util import clean_opt
+
+   # 第一站：模拟命令行参数的清洗
+   print(clean_opt("--save_overwrite"))        # 裸开关
+   print(clean_opt("--model.n-layers=2"))      # 带连字符的嵌套设置
+   print(clean_opt("--wandb=null"))            # null 值
+
+   # 第二站：模拟 train.py:426 的加载调用
+   from olmo.config import TrainConfig
+   cfg = TrainConfig.load(
+       "configs/tiny/OLMo-20M.yaml",
+       ["model.n_layers=2", "dry_run=true"],
+   )
+   print(cfg.model.n_layers)   # 应为 2（被覆盖）
+   print(cfg.model.d_model)    # 应保持 YAML 中的 256
+   print(cfg.dry_run)          # 应为 True
+   ```
+
+2. 运行：`python /tmp/override_demo.py`。
+
+**需要观察的现象**：前三行输出 `save_overwrite=True`、`model.n_layers=2`、`wandb=null`——注意连字符被替换成了下划线，而值里的 `null` 原样保留，之后由 OmegaConf 解析为 Python `None`；后三行验证覆盖生效且未覆盖字段保持 YAML 原值。
+
+**预期结果**：依次输出 `save_overwrite=True` / `model.n_layers=2` / `wandb=null` / `2` / `256` / `True`。此实验全程不访问网络（tiny 配置中的 S3 路径只是普通字符串字段，加载阶段不校验其存在性）。
+
+**待本地验证**：`--wandb=null` 这种写法在 `train.py` 实跑中能否如预期关闭 W&B 初始化，请在综合实践中一并验证。
 
 #### 4.3.5 小练习与答案
 
-**练习 1**：`--save_overwrite`（无值）、`--save-overwrite=true`、`--save_overwrite=true` 三种写法是否等价？
+**练习 1**：README 让 Mac 用户用 `python` 而不是 `torchrun`，脚本是怎么做到「不依赖启动器也能初始化进程组」的？
 
-**参考答案**：等价。`clean_opt` 会给无值参数补 `=True`，剥掉前导 `--`，并把连字符替换为下划线，三种写法最终都变成 `save_overwrite=true`。
+**答案**：见 [scripts/train.py:400-409](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L400-L409)：MPS 分支检测到 `RANK` 等环境变量缺失时，自动补上单进程默认值（`RANK=0`、`WORLD_SIZE=1`、`MASTER_ADDR=0.0.0.0`、`MASTER_PORT=24501`），再用 gloo 后端初始化进程组。`torchrun` 的本职工作（注入这些环境变量）由脚本自己完成了。
 
-**练习 2**：tiny 配置 `num_workers: 32` 在你的 8 核笔记本上可能拖慢甚至拖垮数据加载，如何不改 YAML 解决？
+**练习 2**：`--dry_run` 和 `--dry_run=true` 有区别吗？
 
-**参考答案**：命令行覆盖嵌套键：`--data.num_workers=2`。dotlist 的点号会定位到 `data.num_workers` 这一层，仅覆盖这一个值，`data` 段其余设置（`drop_last`、`instance_filter` 等）原样保留。
+**答案**：没有。前者没有 `=`，`clean_opt` 把它补成 `dry_run=True`（[olmo/util.py:215-216](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/util.py#L214-L219)），与后者最终合并结果一致。README 的 Mac 示例用裸开关 `--save_overwrite` 就是这个机制。
 
-**练习 3**：为什么 `--wandb=null` 能跳过 W&B？如果写 `--wandb=false` 会怎样？
+**练习 3**：如果在 Mac 上运行 tiny 配置，`distributed_strategy: ddp`（YAML 中写死）会不会导致报错？
 
-**参考答案**：`wandb` 字段的类型是 `Optional[WandBConfig]`，`null`（YAML 的空值）会把它设为 `None`，于是 main 的 L113 `if cfg.wandb is not None` 不成立，直接跳过 `wandb.init`。而 `false` 是布尔值，与 `Optional[WandBConfig]` 的 schema 类型不匹配，OmegaConf 合并时会报配置错误——这也体现了 schema 校验的价值：错误用法在启动时就暴露。
+**答案**：不会。[scripts/train.py:427-430](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L427-L430) 在配置加载后、`main()` 之前把 `cfg.distributed_strategy` 改写为 `single`（同时 `init_device` 改为 `mps`），随后 `main()` 走 [221-226 行](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L221-L226)的 `SingleAccelerator` 分支。所以 YAML 的 `ddp` 在 Mac 上实际不生效。
 
 ## 5. 综合实践
 
-**任务：把 tiny 配置改造成「本地数据、本地运行、5 步训练」，完成你的第一次端到端训练。**
+本讲的综合实践就是规格中的主任务，分两部分完成。
 
-综合运用本讲三个模块：启动方式（4.3）、配置覆盖（4.3）、入口流程（4.1），并提前借用下一单元的数据准备工具。
+**任务：把 tiny 配置「钉」在 main() 流水线上，再实跑一次 dry run。**
 
-1. **准备本地数据**。用 `scripts/prepare_memmap_dataset.py` 文档里自带的测试命令（见 [scripts/prepare_memmap_dataset.py:L7-L11](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/prepare_memmap_dataset.py#L7-L11)）：
-   ```bash
-   python scripts/prepare_memmap_dataset.py test_fixtures/*.json.gz -o /tmp/train.npy
-   ```
-   它会把仓库自带的测试语料 tokenize 成内存映射数组（原理在第 2 单元精讲，本讲只当黑盒工具用）。
+**Part A（源码标注）**：打开 `scripts/train.py` 与 `configs/tiny/OLMo-20M.yaml` 两个窗口，对照 4.1.2 的步骤清单与 4.2.2 的映射表，亲手为每个配置段标注消费行号；重点确认三处：`model` 段（第 ⑩ 步）、`optimizer`/`scheduler` 段（第 ⑫ 步）、`data` 段（第 ⑧ 步）。
 
-2. **用命令行覆盖启动一次「最小训练」**（Mac 直接 `python`；CPU Linux 加 `torchrun --standalone --nproc_per_node=1`）：
-   ```bash
-   python scripts/train.py configs/tiny/OLMo-20M.yaml \
-     --run_name=my-first-tiny-run \
-     --save_overwrite=true \
-     --wandb=null \
-     --data.paths=['/tmp/train.npy'] \
-     --data.num_workers=0 \
-     --evaluators=[] \
-     --max_duration=5 \
-     --stop_at=5 \
-     --global_train_batch_size=4 \
-     --device_train_microbatch_size=4
-   ```
-   每个覆盖的理由：本地 `.npy` 替换 S3 路径；关掉 wandb 与评估器（评估数据同样在远端）；批大小缩到单机可承受；只训 5 步。
+**Part B（实跑 dry run）**：执行
 
-3. **验证**：
-   - 日志中依次出现「Saving config → Building model → 参数量 ≈ 2 千万（`Total number of parameters`）→ Starting training... → Training complete」；
-   - `workspace/my-first-tiny-run/` 下出现 `config.yaml` 与 checkpoint 目录；
-   - 打开保存的 `config.yaml`，确认命令行覆盖都写进去了。
+```bash
+python scripts/train.py configs/tiny/OLMo-20M.yaml --dry_run=true --save_overwrite=true
+```
 
-4. **记录与思考**：若某一步失败，按 4.1.2 的流程图定位它发生在哪一行对应的环节（这是比成功更有价值的练习产出）。数据准备脚本的输出格式、批大小与显存的关系等运行时表现，**待本地验证**。
+**需要观察与记录的现象**——你的运行会以三种结局之一收场，每种都对应流水线上的一个确定位置：
+
+1. **卡在/报错于 W&B**（日志停在 `wandb` 相关输出，出现在 `Building model...` 之前）：发生在第 ⑥ 步 [scripts/train.py:112-124](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L112-L124)。追加 ` --wandb=null` 重试。
+2. **报错涉及 S3/网络/凭证**（栈信息里出现 `s3`、`boto` 或 `cached_path`，且发生在 `Building model...` 之前）：发生在第 ⑧ 步 `build_train_dataloader(cfg)`（[scripts/train.py:131-132](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L131-L132)）——`MemMapDataset` 需要访问 S3 上的 `.npy` 文件以读取数据布局（其 `offsets` 属性会创建 S3 客户端，见 [olmo/data/memmap_dataset.py:101-116](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/data/memmap_dataset.py#L101-L116)），本机无法访问 `ai2-llm` 桶时即在此失败。这**不是 bug**，是数据在远端的必然结果；单元 2 会教你用 `scripts/prepare_memmap_dataset.py` 造本地数据来替换这些路径。
+3. **看到 `Dry run complete`**：第 ⑩~⑬ 步全部走通。请记录日志中的 `Total number of parameters`（tiny 模型约 2000 万），并对照模型结构打印认识 `wte`（词嵌入）、`blocks`（8 个 transformer block）、`ln_f`、`ff_out`（输出层）这几个模块名——单元 3 将逐个解剖它们。
+
+**预期成果**：无论哪种结局，你都应该交出两样东西——(1) 一份「日志行 → 步骤编号」对照记录；(2) 一句话结论说明这次运行停在了流水线的第几步、为什么。这正是排查任何 OLMo 训练问题的基本功：先定位「入口流程的哪一步」，再谈具体错误。
+
+**待本地验证**：具体结局取决于本机的 wandb 登录状态、网络与 AWS 凭证，无法在讲义中预判，请以实际运行结果为准。
 
 ## 6. 本讲小结
 
-- `scripts/train.py` 是两段式结构：`__main__` 引导段负责进程组初始化（nccl/gloo）与按硬件改写配置，`main(cfg)` 负责按固定顺序组装 dataloader → evaluators → 模型 → 分布式包装 → 优化器 → Trainer，最后 `trainer.fit()`。
-- 两种启动方式本质相同：`torchrun`（多卡，注入环境变量）与 `python` 直启（Mac MPS，脚本自己补默认环境变量）；Mac/CPU 上配置会被自动改写为 `single` 策略。
-- 命令行覆盖的优先级是 命令行 > YAML > dataclass 默认值，由 `clean_opt` 清洗参数、`BaseConfig.load` 的两次 `om.merge` 完成，且 schema 校验让拼写错误在启动瞬间暴露。
-- tiny 配置（`configs/tiny/OLMo-20M.yaml`）麻雀虽小五脏俱全：约 20M 参数的模型 + 完整 optimizer/scheduler/evaluators 段；文件 4/5 的篇幅是 S3 数据路径清单。
-- `--dry_run=true` 只跳过「保存 config、pre-train checkpoint、训练」三件事，**数据下载照做**——这就是无网络环境下 dry run 仍会卡在 `build_train_dataloader` 的原因。
+- `scripts/train.py` 的 `main(cfg)` 是一条**固定顺序的装配流水线**：校验配置 → 选设备 → 补全批次参数 → 保存配置 → W&B → 种子 → dataloader → 评估器 → 模型 → 分布式包装 → 优化器/调度器 → Trainer →（checkpoint 自检）→ `fit()`。
+- 配置段与组件一一对应：`model` 段喂给 `OLMo(cfg.model)`，`optimizer`/`scheduler` 段喂给 `build_optimizer`/`build_scheduler`，`data` 段喂给 `build_train_dataloader`，`evaluators` 段喂给 `build_evaluators`；部分段（如 `max_grad_norm`）不在入口消费而是随 `cfg` 深入下层组件。
+- YAML 里写的是**全局** batch：每卡 batch \(= \text{global batch} / \text{world\_size}\)，梯度累积 \(= \text{每卡 batch} / \text{microbatch}\)，换算在 [scripts/train.py:81-83](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/train.py#L81-L83)。
+- 两种启动方式：多卡 `torchrun`（NCCL），Mac/CPU 单机 `python` 直启（gloo，脚本自动补单进程环境变量并改写 `init_device` 与 `distributed_strategy`）。
+- 命令行覆盖链路：`clean_opt` 清洗（裸开关补 `=True`、连字符转下划线）→ `om.from_dotlist` → 与 YAML 合并，因此 `--setting.sub=value` 可以盖掉任意嵌套字段。
+- `--dry_run=true` 是免费的体检：跳过配置保存、checkpoint 自检与 `fit()`，但完整执行 dataloader/评估器/模型/优化器构建，任何组件问题都会提前暴露。
 
 ## 7. 下一步学习建议
 
-下一讲（u1-l4「配置系统：BaseConfig 与 OmegaConf」）深入本讲只是路过的配置层：`BaseConfig.new/load/save` 的完整实现、`path.glob`/`path.choose`/`path.last_checkpoint` 三个 OmegaConf resolver，以及 `scripts/init_config.py` 生成配置的方式。
-
-如果想先热身第 2 单元，可以提前浏览 `scripts/prepare_memmap_dataset.py` 的完整实现与 `olmo/tokenizer.py`——你在综合实践里当黑盒用的那个数据准备脚本，马上会被拆开讲清楚；若对入口里一带而过的 `Trainer` 与 `SingleAccelerator` 感兴趣，可直接跳看 [olmo/train.py](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/train.py) 的 `Trainer.fit()`，第 4 单元会逐行走读。
+- **下一讲（u1-l4）**：配置系统 `BaseConfig` 与 OmegaConf。本讲你只看到了 `om.merge` 一行，下一讲将展开 `TrainConfig.load` 背后的结构化 schema 校验、`path.glob` 等 resolver，以及 `scripts/init_config.py` 这个生成配置的脚手架。
+- **补一个本地可跑的数据集**：如果你想在单机真正跑几步训练（而不是 dry run），先预读 [scripts/prepare_memmap_dataset.py](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/scripts/prepare_memmap_dataset.py) 的脚本文档，单元 2（u2-l3）会用它把 `test_fixtures/` 里的样例文本变成本地 `.npy`，替换 tiny 配置的 S3 路径。
+- **带着问题读单元 3**：综合实践中打印出的模型结构（`wte`、`blocks`、`ln_f`、`ff_out`）就是单元 3 的解剖对象，届时回看那份日志会更有感觉。
