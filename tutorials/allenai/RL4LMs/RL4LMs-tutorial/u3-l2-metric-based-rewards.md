@@ -2,138 +2,94 @@
 
 ## 1. 本讲目标
 
-上一讲（u3-l1）我们弄清了奖励函数的**契约**：五个输入、一个 float 输出、稀疏奖励是函数自己的选择。本讲继续往下问一个更实际的问题：**分数从哪来？**
+学完本讲，你应该能够：
 
-对文本生成任务来说，一个天然答案是：**用 NLG（自然语言生成）自动评估指标当分数**。生成得越像参考答案，奖励越高。RL4LMs 在 `reward.py` 里内置了十余个这样的"指标奖励"，ROUGE、METEOR、BLEU、BERTScore、BLEURT、PARENT、TER、chrF 全部被包装成了奖励函数。
-
-学完本讲，你应该能：
-
-1. **说出指标奖励的通用包装套路**：done 时取生成文本与参考文本 → 调用对应的 `BaseMetric` 实现 → 取出分数；非 done 一律返回 0。能独立仿写一个。
-2. **理解奖励塑形（shaping）**：为什么单纯的指标分数不够用、`CommonGenPenaltyShapingFunction` 如何通过 `shaping_fn` 参数叠加进指标奖励。
-3. **解释批式奖励与 -inf 占位回填机制**：`BatchedRewardFunction` 为什么存在、`env.step` 为什么先返回 `-inf`、rollout 阶段如何统一回填，以及批式奖励函数必须遵守的"长度对齐"契约。
-
-本讲仍是"离线代码实践"风格：所有动手环节都不需要跑完整 RL 训练。
+1. 说出 RL4LMs 把 NLG 指标包装成奖励函数的「通用套路」，并能独立实现一个新的指标奖励（如包装 `SacreBLEUMetric`）；
+2. 理解奖励塑形（reward shaping）如何与主奖励组合、它为什么复用同一个奖励契约，以及它与数据池 prompt 模板之间的隐式契约；
+3. 解释 `BatchedRewardFunction` 批式奖励的动机、`TextGenEnv.step` 中 `-inf` 占位的原理，以及 rollout 阶段 `compute_batched_rewards` 统一回填的完整数据流。
 
 ## 2. 前置知识
 
-### 2.1 回顾：奖励契约与稀疏奖励（来自 u3-l1）
+本讲建立在 u3-l1（奖励函数契约）和 u2-l3（Observation 数据结构）之上，另外需要补充几个 NLG 评估领域的名词。
 
-- 奖励函数是可调用对象：`__call__(prev_obs, action, current_obs, done, meta_info) -> float`，由 `TextGenEnv.step` 在**每一步**调用。
-- **稀疏奖励**是最常见的实现选择：中间步返回 `0`，`done=True` 时对整段生成文本打一次分。本讲的全部指标奖励都是稀疏的。
-- `Observation` 上有三个字段是奖励的核心原料（见 [rl4lms/envs/text_generation/observation.py:L11-L35](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/observation.py#L11-L35)）：
-  - `context_text`：已生成的文本（模型的"输出"）；
-  - `target_or_reference_texts`：参考答案列表；
-  - `prompt_or_input_text`：输入提示。
-- 训练时奖励还会加上算法层的 KL 惩罚项（本讲只碰 `task_reward`，KL 细节留到 u5-l2）。
+**NLG 指标是什么。** NLG（Natural Language Generation，自然语言生成）指标用来给一段「生成的文本」对照「参考文本」打分。常见的有：
 
-### 2.2 NLG 指标速览
+- **ROUGE**：以 n-gram 重叠与最长公共子序列衡量生成文本「覆盖」了参考文本多少，常用于摘要；
+- **BLEU / sacreBLEU**：以 n-gram 精确率衡量生成文本有多少出现在参考里，常用于翻译；
+- **METEOR**：考虑词形变化与同义词的对齐式指标；
+- **BERTScore / BLEURT**：用预训练语言模型算语义相似度，BLEURT 的分数可以为负；
+- **PARENT / TER / chrF / SPICE / CIDEr**：分别面向表到文本、编辑距离、字符级 n-gram、语义命题、语料级 TF-IDF 的指标。
 
-NLG 指标就是"给定（生成文本, 参考文本），输出一个质量分数"的自动评估函数。本讲会遇到的指标：
+**句子级分数 vs 语料级分数。** 一次只给一条生成打分的叫句子级（individual）分数；把一批生成放在一起算出的汇总值（通常是均值）叫语料级（corpus-level）分数。本讲会反复遇到 `(individual_scores, corpus_level_score)` 这样的二元组。
 
-| 指标 | 直觉解释 | 常见任务 |
-|---|---|---|
-| ROUGE | 生成文本覆盖了参考文本多少 n-gram（召回倾向的 F1） | 摘要 |
-| BLEU / sacreBLEU | 生成的 n-gram 有多少出现在参考里（精确倾向） | 翻译 |
-| METEOR | 匹配时考虑词干、同义词，比 n-gram 更"宽容" | 通用 |
-| BERTScore | 用 BERT 的上下文向量算词级余弦相似度，语义级对齐 | 通用 |
-| BLEURT | 一个**学习出来的**回归模型给（参考, 生成）对打分 | 翻译/摘要 |
-| PARENT | 表格到文本：兼顾流畅性与对表格内容的忠实度 | ToTTo |
-| TER | 把参考文本"编辑"成生成文本所需的编辑次数（**错误率，越低越好**） | 翻译 |
-| chrF | 字符级 n-gram F 值 | 翻译 |
-| SPICE / CIDEr | 图像描述生成社区的语义/共识指标 | CommonGen |
+**包装器模式。** 一个类内部持有另一个对象、把调用转发给它并在前后做少量加工，这叫包装器（wrapper）。RL4LMs 的「指标奖励」正是：奖励类包着一个指标对象，在 `done` 时调用它取分。
 
-关键认知：**指标分数 ∈ [0, 1]（TER 是错误率，需翻转），天然适合当 RL 的奖励标量**。这就是 RL4LMs 论文的核心卖点——任意 NLG 指标、任意可调用函数都能当奖励。
+**`load_metric` 小知识。** 本仓库锁定 `datasets==2.5.1`（见 [requirements.txt:L5](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/requirements.txt#L5)），`load_metric("rouge")` 这类调用是 datasets 2.x 的旧版指标 API：它会从 HuggingFace Hub 拉取指标脚本，**首次调用需要联网**。这在跑本讲的实践时要注意。
 
-### 2.3 句子级分数与语料级分数
-
-RL4LMs 的指标统一遵守 [rl4lms/envs/text_generation/metric.py:L21-L41](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/metric.py#L21-L41) 的 `BaseMetric` 约定：`compute` 返回一个字典，**值为 `(individual_scores, corpus_level_score)` 二元组**——第一个元素是每条样本各自的分数列表（有些指标给不出，为 `None`），第二个元素是整批样本的汇总分数。
-
-这个约定是理解 4.1 节取分代码的钥匙：奖励函数一次只评**一条**样本，所以"语料级分数 = 这一条样本自己的分数"。下一讲（u3-l3）会看到评估管线如何批量使用同一套指标。
+**回顾两个关键词。** 在 u2-l3 中我们知道：`Observation.context_text` 是当前已生成的文本（即 `info["output"]`），`Observation.target_or_reference_texts` 是本样本的参考文本列表。本讲的所有指标奖励，输入都是从这两个字段取的。
 
 ## 3. 本讲源码地图
 
-| 文件 | 角色 |
-|---|---|
-| [rl4lms/envs/text_generation/reward.py](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py) | 本讲主战场。两个奖励基类、十余个指标奖励、塑形函数、批式奖励全在这里 |
-| [rl4lms/envs/text_generation/metric.py](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/metric.py) | `BaseMetric` 契约与全部指标实现。奖励与评估**共用**这一层 |
-| [rl4lms/envs/text_generation/env.py](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/env.py) | `TextGenEnv.step`：调用奖励的地方，也是 `-inf` 占位的产生地 |
-| [rl4lms/envs/text_generation/alg_wrappers.py](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/alg_wrappers.py) | rollout 主链路。`compute_batched_rewards` 在这里把 `-inf` 回填成真实分数 |
-| [rl4lms/envs/text_generation/registry.py](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/registry.py) | `RewardFunctionRegistry` / `MetricRegistry`：字符串 id → 类 |
-| [scripts/training/task_configs/common_gen/t5_ppo.yml](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/scripts/training/task_configs/common_gen/t5_ppo.yml) | CommonGen 任务的 PPO 配置，能看到 `shaping_fn` 在 YAML 里怎么写 |
+| 文件 | 作用 | 本讲关注点 |
+| --- | --- | --- |
+| `rl4lms/envs/text_generation/reward.py` | 全部奖励函数的定义 | 十余个指标奖励类、两个塑形函数、`RewardFunction`/`BatchedRewardFunction` 基类 |
+| `rl4lms/envs/text_generation/metric.py` | NLG 指标的定义 | `BaseMetric` 契约与 `(individual, corpus)` 返回结构、`SacreBLEUMetric` |
+| `rl4lms/envs/text_generation/env.py` | gym 环境 | `step` 中对批式奖励的 `-inf` 占位 |
+| `rl4lms/envs/text_generation/alg_wrappers.py` | 算法包装器（rollout 主链路） | `compute_batched_rewards` 的统一回填 |
+| `rl4lms/envs/text_generation/registry.py` | 七大注册表 | `RewardFunctionRegistry`、`MetricRegistry` 的 id→类映射 |
+| `rl4lms/envs/text_generation/training_utils.py` | 训练装配 | `build_reward_fn` 如何把 YAML 变成奖励实例 |
+| `scripts/training/task_configs/common_gen/t5_ppo.yml` | CommonGen 任务的 PPO 配置 | `shaping_fn` 的真实配置示例 |
+
+阅读建议：先读 4.1 建立「包装套路」的直觉，再读 4.2 和 4.3 看两个进阶机制，最后做综合实践。
 
 ## 4. 核心概念与源码讲解
 
-### 4.1 指标奖励的通用包装套路
+### 4.1 指标奖励的包装套路：一个指标 → 一个奖励类
 
 #### 4.1.1 概念说明
 
-"用指标当奖励"听起来直白，但要落地成 RL 奖励需要解决三个落差：
+RL 训练只需要一个标量奖励。如果你希望模型「ROUGE 分数变高」，最直接的做法就是：把 ROUGE 分数本身当作奖励。RL4LMs 把这个想法做成了体系——`reward.py` 中有十余个奖励类，每个类内部包着一个 NLG 指标对象，在 episode 结束（`done`）时调用指标、取回分数作为奖励。
 
-1. **输入形状不同**：指标吃的是**文本列表**（`predictions: List[str]`、`references: List[List[str]]`），而奖励契约给的是**单个 Observation**；
-2. **打分时机不同**：指标是"整篇文本评一次"，而奖励是"每个 token 评一次"；
-3. **输出结构不同**：指标返回 `(individual, corpus)` 二元组字典，奖励要的是一个 float。
+这个设计有两个动机：
 
-RL4LMs 的解法是一个高度模板化的包装套路——所有指标奖励类都长着同一副骨架：
-
-```
-如果没到 done：
-    返回 0                     # 稀疏：中间步不打分
-否则：
-    从 next_observation 取生成文本、参考文本
-    包一层列表（batch 大小 = 1）
-    调用指标 → 取分数
-    （可选）叠加塑形分数
-    返回分数
-```
-
-奖励写成公式：
-
-\[ r_t = \begin{cases} 0, & t < T \\ m(x_{1:T}), & t = T \end{cases} \]
-
-其中 \( T \) 是 episode 结束步，\( m \) 是指标函数，\( x_{1:T} \) 是完整生成文本。这就是"稀疏奖励"的标准数学形态。
+1. **为什么只在 `done` 时算？** u3-l1 讲过，稀疏奖励是奖励函数自己的选择——NLG 指标对「半句话」没有意义，只有完整生成才能对照参考打分。中间步一律返回 0。
+2. **为什么是「包装」而不是重写指标？** 同一套指标实现既被训练奖励使用，也被评估管线（u3-l3 的 `evaluate_on_samples`）使用。这样「训练时优化的东西」和「验证时监控选优的东西」是同一个数，不会出现「训练奖励涨了但评估指标不涨」的两套实现分歧。
 
 #### 4.1.2 核心流程
 
-一个指标奖励的完整调用链（承接 u3-l1）：
+十余个指标奖励类都遵循同一个模板，用伪代码概括：
 
-```
-TextGenEnv.step(action)
-  └─ isinstance(reward_function, RewardFunction 普通版)
-      └─ reward_fn(prev_obs, action, current_obs, done, meta_info)
-          └─ done == True:
-              ├─ predicted = [current_obs.context_text]
-              ├─ references = [current_obs.target_or_reference_texts ...]
-              ├─ score = metric.compute(...)   ← 复用 metric.py 或直接 load_metric
-              └─ return score (+ 塑形分数)
+```text
+class XxxRewardFunction(RewardFunction):
+    def __init__(...):
+        self._metric = <BaseMetric 子类，或 load_metric("某指标")>   # 准备指标对象
+
+    def __call__(self, prev_obs, action, next_obs, done, meta_info=None):
+        if not done:
+            return 0                                    # 稀疏：中间步不打分
+        predicted  = [next_obs.context_text]            # 单条生成 → 包成单元素批
+        references = [next_obs.target_or_reference_texts]
+        metric_dict = self._metric.compute(None, predicted, references)
+        return metric_dict["某指标"][1]                   # 取语料级；或 [0][0] 取句子级
 ```
 
-值得注意的一个事实：**`reward.py` 里所有指标奖励都在构造函数里建好自己的指标对象**（如 `self._metric = MeteorMetric()`），而不是每次调用时临时加载——指标加载（尤其 BERTScore/BLEURT 这类带模型的）很贵，必须复用。
+两个关键细节：
+
+- **单元素列表包装**：`BaseMetric.compute` 的契约是批式的（评估时一次喂整个 split），所以给单条样本打分时要手动包成 `[x]`。
+- **取值槽 `[1]` 还是 `[0][0]`**：指标返回 `{name: (individual_scores, corpus_level_score)}`。取 `[1]`（语料级）时，由于输入只有一个元素，「语料级均值」就等于该样本自己的分数；若指标提供了句子级列表，取 `[0][0]`（第一条的句子级分数）也能得到同一个数。两种写法在单样本输入下等价。
 
 #### 4.1.3 源码精读
 
-**先看两个基类**。[rl4lms/envs/text_generation/reward.py:L23-L45](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L23-L45) 定义了普通版 `RewardFunction`（u3-l1 已精读）；[rl4lms/envs/text_generation/reward.py:L48-L65](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L48-L65) 定义了本讲的另一位主角——批式基类：
+**第一步：`BaseMetric` 契约。** 所有指标都实现这个接口，返回值的结构是本讲反复用到的「二元组」：
+
+[rl4lms/envs/text_generation/metric.py:L21-L41](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/metric.py#L21-L41) 定义了 `compute` 的签名（`prompt_texts`、`generated_texts`、`reference_texts`、`meta_infos` 等）和返回值约定：`{metric_name: (individual_scores, corpus_level_score)}`，docstring 里还给了 `"metric_1": ([0.5, 0.5, 0.8], 0.1)` 这样的示例。
+
+**第二步：看一个最简指标。** [rl4lms/envs/text_generation/metric.py:L107-L127](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/metric.py#L107-L127) 的 `MeteorMetric` 内部就是 `load_metric("meteor")`，返回 `{"lexical/meteor": (None, score)}`——句子级槽位是 `None`，只有语料级分数。
+
+**第三步：包装套路的标准样板。** [rl4lms/envs/text_generation/reward.py:L126-L160](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L126-L160) 的 `MeteorRewardFunction` 把它包成奖励。核心就几行（`shaping_fn` 相关的留给 4.2）：
 
 ```python
-class BatchedRewardFunction(ABC):
-    """
-    Computes rewards for several instances at once
-    """
-    @abstractclassmethod
-    def __call__(
-        self,
-        prompt_texts: List[str],
-        gen_texts: List[str],
-        ref_texts: List[List[str]],
-        dones: List[bool],
-        meta_infos: List[Dict[str, Any]] = None,
-    ) -> List[float]:
-```
-
-它不再吃 Observation，而是吃**平铺的文本列表**——`env.step`（单环境单步）根本攒不出这种批，所以批式奖励注定要走另一条数据通路（4.3 节）。
-
-**模板一：复用 metric.py 指标类的 MeteorRewardFunction**。[rl4lms/envs/text_generation/reward.py:L126-L160](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L126-L160)，核心四行：
-
-```python
+# 出自 rl4lms/envs/text_generation/reward.py:L148-L152
 if done:
     references = [next_observation.target_or_reference_texts]
     predicted = [next_observation.context_text]
@@ -141,226 +97,151 @@ if done:
     score = metric_dict["lexical/meteor"][1]
 ```
 
-- `predicted`/`references` 各包一层列表，把单样本伪装成 batch-of-1；
-- `compute` 的第一个参数 `prompt_texts` 传 `None`——METEOR 用不到 prompt；
-- **取分用下标 `[1]`**（语料级分数）。对照 [rl4lms/envs/text_generation/metric.py:L107-L127](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/metric.py#L107-L127)：`MeteorMetric` 返回 `{"lexical/meteor": (None, score)}`，句子级分数是 `None`，只有语料级——batch 为 1 时两者本来就相等，所以取 `[1]` 完全正确。**batch-of-1 是"语料级 = 句子级"成立的唯一条件**，记住这点，4.3 节它会反咬一口。
+`done` 时把生成与参考各包成单元素列表，调用指标，取 `[1]`（语料级）即该样本的 METEOR 分。
 
-**模板二：绕过 metric.py、直接调 `datasets.load_metric` 的 RougeRewardFunction**。[rl4lms/envs/text_generation/reward.py:L163-L205](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L163-L205)：
+**第四步：变体——绕过 metric.py 直接用 `load_metric`。** [rl4lms/envs/text_generation/reward.py:L163-L205](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L163-L205) 的 `RougeRewardFunction` 没有走 `metric.py` 的 `RougeMetric`，而是构造函数里直接 `load_metric("rouge")`。它多了一个 `use_single_ref` 分支：
 
 ```python
-def __init__(self, rouge_type: str, shaping_fn: str = None, use_single_ref: bool = True):
-    self._metric = load_metric("rouge")        # 直接用 HF datasets 的指标
-    self._rouge_type = rouge_type
-    ...
-if done:
-    if self._use_single_ref:
-        references = [next_observation.target_or_reference_texts[0]]   # 只用第一条参考
-    else:
-        references = [next_observation.target_or_reference_texts]     # 多条参考
-    predicted = [next_observation.context_text]
-    metric_results = self._metric.compute(
-        predictions=predicted, references=references, use_stemmer=True)
-    reward = metric_results[self._rouge_type].mid.fmeasure
+# 出自 rl4lms/envs/text_generation/reward.py:L188-L192
+if self._use_single_ref:
+    references = [next_observation.target_or_reference_texts[0]]
+else:
+    references = [next_observation.target_or_reference_texts]
 ```
 
-三个新知识点：
+单参考分支喂给 HF rouge 的是 `[第一条参考]`（字符串列表），多参考分支喂的是 `[[ref1, ref2, ...]]`（列表的列表）。取分方式是 `metric_results[self._rouge_type].mid.fmeasure`（[reward.py:L195-L198](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L195-L198)）。
 
-- **`rouge_type` 参数化**：`rouge1`/`rouge2`/`rougeL` 由 YAML 传入（`args` 直接变成构造参数，u1-l3 讲过的装配机制）；
-- **`use_single_ref`**：注释 `# TBD: considers only one reference for now`——多参考时只取第一条。这是从评估惯例继承的权宜之计；
-- **`.mid.fmeasure`**：HF rouge 指标对 bootstrap 采样给出 low/mid/high 三个置信区间值，奖励取中值 F1。
+所以「包装套路」有两个变体：**变体 A** 包装 `metric.py` 里的 `BaseMetric` 子类（METEOR、BERTScore、BLEU、PARENT、RougeLMax、TER、chrF）；**变体 B** 直接 `load_metric(...)`（ROUGE、sacreBLEU、BLEURT）。无论哪种，套路骨架完全一致。
 
-**全家福：reward.py 里的指标奖励一览**（均已在 [rl4lms/envs/text_generation/registry.py:L116-L136](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/registry.py#L116-L136) 注册）：
+**第五步：整个奖励家族总览。** 结合 [rl4lms/envs/text_generation/registry.py:L116-L136](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/registry.py#L116-L136) 的注册表，可以一张表看全：
 
-| 类名 | 注册 id | 底层指标 | 精读锚点 |
-|---|---|---|---|
-| `MeteorRewardFunction` | `meteor` | `MeteorMetric`（复用） | [reward.py:L126-L160](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L126-L160) |
-| `RougeRewardFunction` | `rouge` | `load_metric("rouge")`（直连） | [reward.py:L163-L205](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L163-L205) |
-| `RougeCombined` | `rouge_combined` | rouge1/2/L 三者取均值 | [reward.py:L208-L248](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L208-L248) |
-| `BERTScoreRewardFunction` | `bert_score` | `BERTScoreMetric`（复用） | [reward.py:L251-L270](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L251-L270) |
-| `BLEURewardFunction` | `bleu` | `BLEUMetric`（复用） | [reward.py:L273-L292](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L273-L292) |
-| `SacreBleu` | `sacre_bleu` | `load_metric("sacrebleu")`（直连） | [reward.py:L295-L316](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L295-L316) |
-| `BLEURTRewardFunction` | `bleurt` | `load_metric("bleurt")`（直连） | [reward.py:L486-L507](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L486-L507) |
-| `PARENTRewardFunction` | `parent` | `ParentToTTo`，从 `meta_info` 取表 | [reward.py:L510-L533](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L510-L533) |
-| `RougeLMaxRewardFunction` | `rouge_l_max` | `RougeLMax`，多条参考取最大 | [reward.py:L536-L556](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L536-L556) |
-| `TER` | `ter` | `TERMetric`，**分数取 1 − TER** | [reward.py:L559-L581](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L559-L581) |
-| `chrF` | `chrf` | `chrFmetric` | [reward.py:L584-L605](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L584-L605) |
-| `SpiderRewardFunction`（批式） | `spider` | SPICE + CIDEr 加权组合 | [reward.py:L371-L434](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L371-L434) |
-| `IntentAccuracy`（批式） | `intent_accuracy` | 意图分类器 + METEOR 塑形 | [reward.py:L608-L659](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L608-L659) |
+| 注册表 id | 奖励类（均在 reward.py） | 底层指标来源 | 取分方式 | 备注 |
+| --- | --- | --- | --- | --- |
+| `meteor` | `MeteorRewardFunction` | `MeteorMetric` | `["lexical/meteor"][1]` | 支持 `shaping_fn` |
+| `rouge` | `RougeRewardFunction` | `load_metric("rouge")` | `[rouge_type].mid.fmeasure` | `use_single_ref`；支持 `shaping_fn` |
+| `rouge_combined` | `RougeCombined` | `load_metric("rouge")` | rouge1/2/L 的 fmeasure 均值 | 支持 `shaping_fn` |
+| `bert_score` | `BERTScoreRewardFunction` | `BERTScoreMetric` | `["semantic/bert_score"][1]` | 语义相似度，需下载模型 |
+| `bleu` | `BLEURewardFunction` | `BLEUMetric` | `["lexical/bleu"][1]` | 语料级 BLEU |
+| `bleurt` | `BLEURTRewardFunction` | `load_metric("bleurt")` | `["scores"][0]` | 句子级，分数可为负 |
+| `sacre_bleu` | `SacreBleu` | `load_metric("sacrebleu")` | `["score"] / 100` | 归一到 0~1 |
+| `parent` | `PARENTRewardFunction` | `ParentToTTo` | `["table_to_text/parent_overall_f_score"][0][0]` | 依赖 `meta_info`，见下 |
+| `rouge_l_max` | `RougeLMaxRewardFunction` | `RougeLMax` | `["lexical/rouge_l_max"][0][0]` | 多条参考取最大 |
+| `ter` | `TER` | `TERMetric` | `1 - ["lexical/ter"][1]` | 方向反转，见下 |
+| `chrf` | `chrF` | `chrFmetric` | `["lexical/chrf"][1]` | 字符级 n-gram |
+| `spider` | `SpiderRewardFunction` | SPICE + CIDEr | 两者加权和 | **批式**（4.3） |
+| `intent_accuracy` | `IntentAccuracy` | 意图分类器 + METEOR | intent 分 + METEOR 塑形 | **批式**（4.3），u3-l4 详讲 |
+| `learned_reward` | `LearnedBatchedRewardFunction` | 分类器模型 | `softmax(logits)[label_ix]` | **批式**，u3-l4 详讲 |
+| `common_gen_preference_model` | `CommonGenPrefRM` | 偏好模型 + METEOR + 惩罚 | 组合 | **批式**，u3-l4 详讲 |
+| `common_gen_repeat_penalty(_batched)` | 两个塑形类 | — | 0 或 -1 | 塑形函数（4.2、4.3） |
+| `increasing_numbers` / `sentences_with_dates` | `test_reward.py` 规则奖励 | — | 手写规则 | u3-l1 已精读 |
 
-几个值得一说的细节：
+三个值得单独看的成员：
 
-- **TER 的翻转**：[rl4lms/envs/text_generation/reward.py:L578-L579](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L578-L579) 中 `score = 1 - score`。TER 是**错误率**（越小越好），奖励必须"越大越好"，所以取补。这是"指标方向性"要自己校准的好例子。
-- **sacreBLEU 的归一化**：[rl4lms/envs/text_generation/reward.py:L312-L315](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L312-L315) 返回 `metric_results["score"] / 100`——HF 指标给的是百分制，奖励里压回 [0, 1]。`metric.py` 的 [SacreBLEUMetric:L593-L614](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/metric.py#L593-L614)、`TERMetric`、`chrFmetric` 也做了同样的除以 100。
-- **PARENT 的特殊输入**：[rl4lms/envs/text_generation/reward.py:L528-L531](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L528-L531) 不用参考文本，而是把 `meta_info` 传给指标——ToTTo 任务的表数据藏在样本的 `meta_data` 里（u2-l1 讲过 Sample 四字段），指标从 `info["raw_table"]` 取表。**奖励契约的 `meta_info` 参数在这里真正派上了用场**。
-- **两种包装风格并存**：Meteor/BERTScore/BLEU/PARENT/TER/chrF/RougeLMax 复用 `metric.py` 的类；Rouge/sacreBLEU/BLEURT 直接连 `load_metric`。好处是同一指标只维护一份实现（前者），代价是 reward 与 metric 的取分下标耦合（`[0][0]` vs `[1]`——取决于该指标是否提供句子级分数，见 [metric.py:L189](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/metric.py#L189) BERTScore 给了 `(bert_scores, corpus)` 两种，而 [metric.py:L126](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/metric.py#L126) METEOR 只有 `(None, score)`）。
+- **TER 的方向反转**：TER（Translation Edit Rate）衡量把生成改成参考需要多少次编辑，「越低越好」；而 RL 奖励需要「越高越好」，所以 [rl4lms/envs/text_generation/reward.py:L574-L580](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L574-L580) 里先取分再做 `score = 1 - score`（`TERMetric` 内部已先除以 100 归一，见 [metric.py:L632-L636](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/metric.py#L632-L636)）。**把指标当奖励时，分数方向和量纲必须归一到「越大越好、量级合理」**——这是自己实现时最容易忘的一步。
+- **PARENTRewardFunction 不用参考文本、改用 `meta_info`**：[rl4lms/envs/text_generation/reward.py:L527-L532](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L527-L532) 给 `compute` 的参考位置传的是 `None`，真实输入是 `meta_info` 里的 `raw_table`（PARENT 是表到文本指标，拿生成与**表格**比对）。这演示了契约中 `meta_info` 参数的用途。
+- **`SacreBLEUMetric`（实践任务的目标）**：[rl4lms/envs/text_generation/metric.py:L593-L614](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/metric.py#L593-L614) 内部 `load_metric("sacrebleu")`，把 0~100 的分数除以 100，返回 `{"lexical/sacrebleu": (None, bleu_score)}`。
 
-最后看 `reward.py` 自带的演示入口 [rl4lms/envs/text_generation/reward.py:L662-L679](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L662-L679)：
-
-```python
-predictions = "hello there general kenobi"
-references = ["hello there general kenobi", "hello there!!"]
-observation = Observation(
-    None, None, None, None, None, predictions, references, None, None, None, None
-)
-reward_fn = MeteorRewardFunction()
-print(reward_fn(None, None, observation, True))
-```
-
-它手工拼了一个只填 `context_text`（第 6 位）和 `target_or_reference_texts`（第 7 位）的假 Observation，直接调用奖励——**这就是不跑训练也能单测奖励函数的官方姿势**，本讲的实践会反复用到它。
+**最后看装配。** YAML 的 `reward_fn` 块经 [rl4lms/envs/text_generation/training_utils.py:L46-L49](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/training_utils.py#L46-L49) 的 `build_reward_fn` 实例化：`RewardFunctionRegistry.get(config["id"], config.get("args", {}))`，即「字符串 id 查类、args 当构造参数」。注册表的 `get`/`add` 定义在 [rl4lms/envs/text_generation/registry.py:L138-L146](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/registry.py#L138-L146)。注意 `RewardFunctionRegistry` 与 `MetricRegistry`（[registry.py:L149-L182](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/registry.py#L149-L182)）是两个独立的注册表，`meteor`、`rouge_l_max`、`sacre_bleu` 等 id 在两边各有一个入口：奖励侧入口参与训练，指标侧入口只用于评估监控。
 
 #### 4.1.4 代码实践
 
-**目标**：仿照 `RougeRewardFunction`/`MeteorRewardFunction` 的模板，实现一个包装 `SacreBLEUMetric` 的自定义奖励函数（注册为 `my_sacrebleu`），并用假 Observation 验证打分正确。
+**实践 1：跑通 reward.py 自带的 `__main__` 演示。** `reward.py` 末尾自带一个不依赖环境的小演示（[rl4lms/envs/text_generation/reward.py:L662-L694](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L662-L694)）：手工构造一个只填了 `context_text`（生成文本）和 `target_or_reference_texts`（参考）两个有效字段的 `Observation`，然后依次调用 METEOR、chrF、ROUGE、BERTScore、BLEU、BLEURT 奖励并打印分数。
 
-> 背景说明：reward.py 其实已有直连 `load_metric("sacrebleu")` 的 `SacreBleu`（注册 id 也是 `sacre_bleu`）。本实践故意改走"复用 metric.py 指标类"的包装路线，练的就是 4.1.1 的套路。
+1. 实践目标：直观看到「同一句完全命中的生成，在不同指标奖励下拿到的分数」。
+2. 操作步骤：
+   - 确保已按 u1-l1 的方式 `pip install -e .`；
+   - 建议先把演示中 `BERTScoreRewardFunction` 与 `BLEURTRewardFunction` 两行注释掉（它们要下载大模型），只留 METEOR/chrF/ROUGE 系列；
+   - 在仓库根目录运行 `python -m rl4lms.envs.text_generation.reward`（首次运行会经 `load_metric` 联网拉取指标脚本）。
+3. 需要观察的现象：每行打印一个 0~1 的分数。
+4. 预期结果：生成文本与第一条参考完全一致，ROUGE 各型 fmeasure 与 METEOR 应接近 1.0。具体数值**待本地验证**（本讲不假设已运行）。
+5. 顺带读懂一个技巧：演示用 `Observation(None, None, None, None, None, predictions, references, None, None, None, None)` 按位置传参——第 6、7 个位置正好是 `context_text` 与 `target_or_reference_texts`（字段顺序见 [rl4lms/envs/text_generation/observation.py:L10-L35](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/observation.py#L10-L35)）。指标奖励只读这两个字段，所以其余字段填 `None` 也能正常打分——这是「手工单测奖励函数」的最小途径。
 
-**步骤**：
+**实践 2：仿照 `RougeRewardFunction` 实现 `MySacreBLEURewardFunction`。** 注册表里虽有 `sacre_bleu`（变体 B，直接 `load_metric`），但按本讲规格，我们用「变体 A：包装 `SacreBLEUMetric`」再实现一遍，体会套路的可复制性。
 
-1. 先跑通仓库自带演示（需要 u1-l1 的 `pip install -e .` 安装环境）：
-
-   ```bash
-   python rl4lms/envs/text_generation/reward.py
-   ```
-
-   注意两点：`load_metric`（`datasets==2.5.1`，见 [requirements.txt:L5](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/requirements.txt#L5)）首次使用会从 HuggingFace Hub 下载指标脚本，需要联网；末尾的 BERTScore/BLEURT 需要额外下载模型，失败不影响前面的轻量指标。
-
-2. 在你自己的脚本（**示例代码**，不是仓库文件）中实现奖励类并注册：
-
-   ```python
-   # 示例代码
-   from typing import Any, Dict
-   from rl4lms.envs.text_generation.metric import SacreBLEUMetric
-   from rl4lms.envs.text_generation.observation import Observation
-   from rl4lms.envs.text_generation.registry import RewardFunctionRegistry
-   from rl4lms.envs.text_generation.reward import RewardFunction
+```python
+# 示例代码：my_sacrebleu_reward.py（学习用脚本，不是仓库原有代码）
+from rl4lms.envs.text_generation.metric import SacreBLEUMetric
+from rl4lms.envs.text_generation.observation import Observation
+from rl4lms.envs.text_generation.reward import RewardFunction
 
 
-   class SacreBLEURewardFunction(RewardFunction):
-       def __init__(self, **metric_args) -> None:
-           super().__init__()
-           self._metric = SacreBLEUMetric(**metric_args)   # 构造时建好指标对象
+class MySacreBLEURewardFunction(RewardFunction):
+    """包装 SacreBLEUMetric 的指标奖励（示例代码）。"""
 
-       def __call__(
-           self,
-           current_observation: Observation,
-           action: int,
-           next_observation: Observation,
-           done: bool,
-           meta_info: Dict[str, Any] = None,
-       ) -> float:
-           if done:
-               # 套路三步：取文本 → 包列表 → batch-of-1 打分
-               references = [next_observation.target_or_reference_texts]
-               predicted = [next_observation.context_text]
-               metric_dict = self._metric.compute(None, predicted, references)
-               # SacreBLEUMetric 只有语料级分数（individual 为 None）→ 取 [1]
-               return metric_dict["lexical/sacrebleu"][1]
-           return 0
+    def __init__(self, **args) -> None:
+        super().__init__()
+        self._metric = SacreBLEUMetric(**args)   # args 透传给 sacrebleu，如 tokenize="intl"
+
+    def __call__(self, current_observation, action, next_observation,
+                 done, meta_info=None) -> float:
+        if done:
+            references = [next_observation.target_or_reference_texts]
+            predicted = [next_observation.context_text]
+            metric_dict = self._metric.compute(None, predicted, references)
+            return metric_dict["lexical/sacrebleu"][1]   # 单样本时语料级 == 该样本分数
+        return 0
 
 
-   RewardFunctionRegistry.add("my_sacrebleu", SacreBLEURewardFunction)
-   ```
+if __name__ == "__main__":
+    obs = Observation(
+        prompt_or_input_encoded_pt=None, prompt_or_input_attention_mask_pt=None,
+        prompt_or_input_text="", context_encoded_pt=None,
+        context_attention_mask_pt=None, context_text="hello there general kenobi",
+        target_or_reference_texts=["hello there general kenobi", "hello there!!"],
+        input_encoded_pt=None, input_attention_mask_pt=None,
+        action_history=None, meta_info={},
+    )
+    reward_fn = MySacreBLEURewardFunction()
+    print("done 时的奖励：", reward_fn(None, None, obs, True))    # 预期 1.0（完全命中）
+    print("中间步的奖励：", reward_fn(None, None, obs, False))   # 预期 0（稀疏）
+```
 
-3. 用 `reward.py` `__main__` 的假 Observation 手法验证：
-
-   ```python
-   # 示例代码（续）
-   obs = Observation(None, None, None, None, None,
-                     "hello there general kenobi",
-                     ["hello there general kenobi", "hello there!!"],
-                     None, None, None, None)
-   fn = RewardFunctionRegistry.get("my_sacrebleu", {})
-   print("done 时:", fn(None, None, obs, True))    # 预期 ≈ 1.0（完全匹配）
-   print("非 done:", fn(None, None, obs, False))   # 预期 0（稀疏）
-   ```
-
-**观察现象**：
-
-- `done=False` 时打印 `0`——稀疏性由奖励函数自己保证；
-- `done=True` 时应得到接近 1 的分数；
-- 把 `context_text` 换成一句毫不相干的文本，分数应显著下降。
-
-**预期结果**：完全匹配时 sacreBLEU=100 → 除以 100 后奖励为 1.0；不匹配文本的分数介于 0 与 1 之间。精确数值**待本地验证**。
-
-**常见坑**：`compute` 的 `references` 参数必须是**列表的列表**（每条生成可配多条参考）。假 Observation 的 `target_or_reference_texts` 本身是列表，再包一层 `[...]` 才是正确形状——对照 [metric.py:L609-L611](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/metric.py#L609-L611)。
+1. 实践目标：验证你能在不看答案的情况下独立写出一个指标奖励。
+2. 操作步骤：把上面的示例代码保存为独立脚本（建议放在仓库外的练习目录），运行它。
+3. 需要观察的现象：`done=True` 时返回接近 1.0 的分数；`done=False` 时返回 0。
+4. 预期结果：完全命中参考时 sacreBLEU 为 100，`SacreBLEUMetric` 除以 100 后奖励应为 1.0。具体数值**待本地验证**。
+5. 说明：这里用关键字参数构造 `Observation`，比 `__main__` 演示的一串 `None` 位置参数更不易错。
 
 #### 4.1.5 小练习与答案
 
-**练习 1**：`MeteorRewardFunction` 取分用 `metric_dict["lexical/meteor"][1]`，而 `PARENTRewardFunction` 用 `scores["table_to_text/parent_overall_f_score"][0][0]`。为什么一个取 `[1]`、一个取 `[0][0]`？
+**练习 1**：`MeteorRewardFunction` 里 `metric_dict["lexical/meteor"][1]` 取的是句子级还是语料级分数？为什么单样本输入下这样取是安全的？
 
-**答案**：`[0]` / `[1]` 对应 `BaseMetric` 约定的 `(句子级分数, 语料级分数)` 二元组。METEOR 的 HF 指标只给一个总分，句子级是 `None`，只能取 `[1]`；PARENT 的实现返回逐条 F 分数列表，奖励评的是单条样本，所以取第 0 条样本的分数 `[0][0]`。batch-of-1 时两种取法数值一致，但**如果哪天改成批量打分，`[1]` 会退化成"整批平均"**——这正是 4.3 节批式奖励必须重新设计取分方式的原因。
+> **答案**：取的是语料级（`MeteorMetric` 的句子级槽位是 `None`）。输入只有一个元素时，语料级分数（均值）就等于该样本自己的分数，所以 `[1]` 恰好是本样本的 METEOR 分。
 
-**练习 2**：`TER` 奖励为什么要写 `score = 1 - score`？如果忘了翻转会发生什么？
+**练习 2**：`TER` 奖励为什么要写 `score = 1 - score`？如果忘了这步会发生什么？
 
-**答案**：TER 是翻译错误率，越低越好；奖励约定越大越好，方向相反，所以要取补。忘了翻转的话，模型会被激励生成**离参考越来越远**的文本——一个方向性 bug 就足以让整个训练南辕北辙，而且损失曲线看起来"完全正常"。
+> **答案**：TER 是「编辑距离比率」，越低越好；RL 奖励需要越大越好，所以要反转方向。忘了这步，策略梯度会把「改得越差」当成越好，模型朝错误方向优化——这是把指标当奖励时必须检查的「分数方向」问题。
 
-**练习 3**：为什么所有指标奖励都在 `__init__` 里创建 `self._metric`，而不是在 `__call__` 里临时 `load_metric`？
+**练习 3**：`RougeRewardFunction` 的 `use_single_ref=True` 与 `False` 两个分支喂给指标的东西有什么区别？
 
-**答案**：构造函数只在装配时调用一次，而 `__call__` 每个 done 步都会调用。`load_metric`（以及 BERTScore/BLEURT 背后的模型加载）开销大且结果不变，放在 `__call__` 里会让训练慢到不可用。这也提示我们：自定义奖励里任何重资源（模型、大词表）都应初始化一次并复用。
+> **答案**：`True` 时 `references = [refs[0]]`，即一个「字符串列表」，只用第一条参考；`False` 时 `references = [refs]`，即「列表的列表」，把所有参考都交给 ROUGE 取最优匹配。默认 `True`（代码注释标注 TBD，目前只考虑单参考）。
 
-### 4.2 奖励塑形函数
+### 4.2 奖励塑形函数：给主奖励打「防作弊补丁」
 
 #### 4.2.1 概念说明
 
-单一指标分数有个隐患：**指标会有盲区，而 RL 是最擅长钻空子的优化器**。
+指标奖励只看「与参考像不像」，不管模型怎么凑出这个分数。一个真实案例是 CommonGen 任务（给定几个概念词，生成包含它们的句子）：模型可能学会直接复读 prompt，比如把 `"generate a sentence with: fire bank"` 原样吐出来——它与 prompt 高度重叠，某些指标分不低，但完全不是合法生成。
 
-以 CommonGen 任务为例（给定一组概念词，生成包含它们的句子）：如果奖励只有 METEOR 分数，模型很容易学到一个作弊解——直接把 prompt 里的概念词**原样复读**出来（"generate a sentence with: dog, cat"），或者复述指令词 "generate"/"sentence"。这种输出的 METEOR 分不低（和参考有词重叠），任务却完全失败。
+解决方案叫**奖励塑形（reward shaping）**：在主奖励之上叠加一个辅助的惩罚/引导信号。RL4LMs 的实现方式非常轻：主奖励类的构造函数接收一个字符串 `shaping_fn`（塑形函数在注册表里的 id），构造时从 `RewardFunctionRegistry` 解析成实例；`done` 时把主奖励与塑形奖励相加：
 
-奖励塑形（reward shaping）就是在主奖励上**叠加一个辅助惩罚项**，把已知的作弊模式显式压下去：
+\[ r = r_{\text{metric}} + r_{\text{shaping}} \]
 
-\[ r = \underbrace{m(x)}_{\text{指标奖励}} + \underbrace{p(x)}_{\text{塑形惩罚}} \]
-
-在 RL4LMs 里，塑形函数不是一个独立的配置块，而是主奖励的**一个字符串参数** `shaping_fn`——主奖励构造时从注册表把它解析成实例，done 时先算主分、再算塑形分、相加返回。
+关键设计：**塑形函数与主奖励是同一个契约**（都是 `RewardFunction`），主奖励直接用同样的五参数调用它。于是任何注册过的奖励都能当塑形函数用，不需要发明新机制。
 
 #### 4.2.2 核心流程
 
-`shaping_fn` 的装配与调用链：
+以 CommonGen 的配置为例，完整链路是：
 
-```
-YAML:  reward_fn.args.shaping_fn: "common_gen_repeat_penalty"
-  ↓ build_reward_fn（u1-l3 的工厂）
-MeteorRewardFunction(shaping_fn="common_gen_repeat_penalty")
-  ↓ 构造函数内
-RewardFunctionRegistry.get("common_gen_repeat_penalty", {})
-  → 拿到 CommonGenPenaltyShapingFunction 的实例
-  ↓ 训练中 done 步
-score = metric分数 + shaping_fn(prev_obs, action, next_obs, done, meta_info)
-```
-
-注意一个精妙之处：**塑形函数本身就是普通 `RewardFunction`**（同样的五输入契约），所以它能复用同一张注册表——注册表里存的类既可当主奖励也可当塑形函数，身份由"谁调用它"决定。
+1. YAML 写 `reward_fn: {id: meteor, args: {shaping_fn: "common_gen_repeat_penalty"}}`；
+2. `build_reward_fn` 构造 `MeteorRewardFunction`，其 `__init__` 内用 `RewardFunctionRegistry.get(shaping_fn, {})` 把字符串解析成塑形实例；
+3. 训练中每个 `done` 步：METEOR 分数 + 塑形分数 = 最终任务奖励。
 
 #### 4.2.3 源码精读
 
-**CommonGenPenaltyShapingFunction**，[rl4lms/envs/text_generation/reward.py:L71-L95](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L71-L95)：
+**塑形的注入点。** [rl4lms/envs/text_generation/reward.py:L127-L136](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L127-L136)（`MeteorRewardFunction.__init__`）：
 
 ```python
-if done:
-    prompt_text = next_observation.prompt_or_input_text
-    prefix = "generate a sentence with: "
-    concept_n_grams = prompt_text.split(prefix)[1][:-1]
-
-    if (
-        concept_n_grams.lower() in next_observation.context_text.lower()
-        or prefix in next_observation.context_text.lower()
-        or "generate" in next_observation.context_text.lower()
-        or "sentence" in next_observation.context_text.lower()
-    ):
-        penalty_score = -1
-    else:
-        penalty_score = 0
-    return penalty_score
-return 0
-```
-
-逐条解读：
-
-- **`[:-1]` 剥掉概念串末尾的句号**：CommonGen 数据池用 `concept_end_token: '.'` 拼接概念词（见 [common_gen/t5_ppo.yml:L39-L44](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/scripts/training/task_configs/common_gen/t5_ppo.yml#L39-L44)），prompt 形如 `generate a sentence with: dog cat.`；
-- **四个泄漏检测**：概念词组原样出现、指令前缀出现、"generate"/"sentence" 字样出现——任一命中即罚 `-1`；
-- **同样是稀疏的**：非 done 步一律 0，只在 episode 结束时对完整文本做一次判定。
-
-**主奖励侧的接线**，以 `MeteorRewardFunction` 为例，[rl4lms/envs/text_generation/reward.py:L130-L136](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L130-L136)：
-
-```python
+# 出自 rl4lms/envs/text_generation/reward.py:L130-L136
 from rl4lms.envs.text_generation.registry import RewardFunctionRegistry
 
 self._shaping_fn = (
@@ -370,405 +251,335 @@ self._shaping_fn = (
 )
 ```
 
-`Registry.get` 内部执行 `reward_cls(**kwargs)`（[registry.py:L138-L142](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/registry.py#L138-L142)），所以 `_shaping_fn` 拿到的是**实例**。done 时的叠加在 [reward.py:L154-L159](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L154-L159)：
+注意 `import` 写在函数体内部而不是文件顶部——因为 `registry.py` 在模块级导入 `reward.py`（见 [registry.py:L58-L77](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/registry.py#L58-L77)），`reward.py` 若再在顶部导入 registry 就成了循环导入，运行时反而先崩。这是读这段代码时容易疑惑、值得记住的工程细节。
+
+**相加的位置。** [rl4lms/envs/text_generation/reward.py:L154-L158](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L154-L158)：`done` 分支里用与主奖励完全相同的五个参数调用塑形函数，把结果加到 METEOR 分数上。`RougeRewardFunction`（[reward.py:L199-L203](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L199-L203)）、`RougeCombined`（[reward.py:L242-L246](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L242-L246)）是同样的写法。
+
+**塑形函数本体。** [rl4lms/envs/text_generation/reward.py:L71-L95](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L71-L95) 的 `CommonGenPenaltyShapingFunction` 专门惩罚四种作弊输出（命中任一即 -1，否则 0）：
 
 ```python
-if self._shaping_fn is not None:
-    aux_score = self._shaping_fn(
-        current_observation, action, next_observation, done, meta_info
-    )
-    score = score + aux_score
+# 出自 rl4lms/envs/text_generation/reward.py:L85-L93（节选）
+if (
+    concept_n_grams.lower() in next_observation.context_text.lower()
+    or prefix in next_observation.context_text.lower()
+    or "generate" in next_observation.context_text.lower()
+    or "sentence" in next_observation.context_text.lower()
+):
+    penalty_score = -1
+else:
+    penalty_score = 0
 ```
 
-`RougeRewardFunction`（[reward.py:L199-L204](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L199-L204)）、`RougeCombined`（[reward.py:L242-L247](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L242-L247)）的这段代码几乎逐字相同——**支持塑形是"复制粘贴级别"的模板代码**。
+四个条件分别是：生成里含**概念词串本身**、含**prompt 前缀**、含单词 "generate"、含单词 "sentence"——覆盖「把任务指令复述出来」的各种变体。
 
-**YAML 里的真实用法**，[scripts/training/task_configs/common_gen/t5_ppo.yml:L7-L10](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/scripts/training/task_configs/common_gen/t5_ppo.yml#L7-L10)：
+**`[:-1]` 背后的隐式契约。** [reward.py:L81-L83](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L81-L83) 用 `prompt_text.split(prefix)[1][:-1]` 提取概念词：按硬编码前缀 `"generate a sentence with: "` 切开、去掉最后一个字符（句号）。这能工作的前提是 CommonGen 数据池恰好按「`prefix + 概念词 + concept_end_token('.')`」构造 prompt——见 [rl4lms/data_pools/custom_text_generation_pools.py:L119-L129](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/data_pools/custom_text_generation_pools.py#L119-L129) 中 `prefix`、`concept_end_token` 的拼接，以及配置文件里的取值。这正是 u2-l1 说的「数据池的 prompt 模板被奖励函数硬编码依赖」：换模板不换奖励，`split(prefix)[1]` 会直接 `IndexError`。
 
-```yaml
-reward_fn:
-  id: meteor
-  args:
-    shaping_fn: "common_gen_repeat_penalty"
-```
+**真实配置。** [scripts/training/task_configs/common_gen/t5_ppo.yml:L7-L17](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/scripts/training/task_configs/common_gen/t5_ppo.yml#L7-L17) 是 `meteor + common_gen_repeat_penalty` 组合的实战写法；紧随其后的注释块（[t5_ppo.yml:L22-L36](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/scripts/training/task_configs/common_gen/t5_ppo.yml#L22-L36)）还列出了 `spider` 的三种系数组合，都搭配批式塑形 `common_gen_repeat_penalty_batched`。要澄清一点：`build_reward_fn` 只接受**单个** `id`（[training_utils.py:L46-L49](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/training_utils.py#L46-L49)），注释里的 `values:` 列表只是「备选菜单」，不是已实现的多奖励混合机制。
 
-同一文件 L11-L36 的注释里还列出了备选组合：`rouge_combined` + 塑形、`rouge` + 塑形、`spider` + **批式塑形** `common_gen_repeat_penalty_batched`——后者正是 4.3 节的主角之一。
-
-值得留意的隐患（与 u2-l1 的"数据池 prompt 模板被硬编码依赖"一脉相承）：`prefix = "generate a sentence with: "` 是**硬编码**的，与 CommonGen 数据池的 `prefix` 参数构成隐式契约。给别的任务用这个塑形函数，prompt 里没有该前缀时 `split(prefix)[1]` 会直接 IndexError。
+**哪些主奖励支持塑形？** 只有构造函数带 `shaping_fn` 参数的：非批式的 `MeteorRewardFunction`、`RougeRewardFunction`、`RougeCombined`，以及批式的 `SpiderRewardFunction`。`BERTScoreRewardFunction`、`BLEURewardFunction` 等没有这个参数——想给它们加塑形就得改代码，这也可以看作框架留给二次开发的一个小扩展点（u7-l2 会再遇到）。
 
 #### 4.2.4 代码实践
 
-**目标**：给你在 4.1.4 写的 `SacreBLEURewardFunction` 接上塑形惩罚，验证"作弊文本被扣分、干净文本不受罚"。
+手工单测塑形函数，观察三种生成文本的打分差异。
 
-**步骤**（**示例代码**）：
+```python
+# 示例代码：shaping_demo.py（学习用脚本，不是仓库原有代码）
+from rl4lms.envs.text_generation.observation import Observation
+from rl4lms.envs.text_generation.registry import RewardFunctionRegistry
 
-1. 给构造函数加 `shaping_fn` 参数（照抄 `MeteorRewardFunction` 的接线）：
 
-   ```python
-   def __init__(self, shaping_fn: str = None, **metric_args) -> None:
-       super().__init__()
-       self._metric = SacreBLEUMetric(**metric_args)
-       from rl4lms.envs.text_generation.registry import RewardFunctionRegistry
+def make_obs(prompt: str, gen: str) -> Observation:
+    return Observation(
+        prompt_or_input_encoded_pt=None, prompt_or_input_attention_mask_pt=None,
+        prompt_or_input_text=prompt, context_encoded_pt=None,
+        context_attention_mask_pt=None, context_text=gen,
+        target_or_reference_texts=["a house on the river bank caught fire"],
+        input_encoded_pt=None, input_attention_mask_pt=None,
+        action_history=None, meta_info={},
+    )
 
-       self._shaping_fn = (
-           RewardFunctionRegistry.get(shaping_fn, {})
-           if shaping_fn is not None
-           else shaping_fn
-       )
-   ```
 
-2. `done` 分支在 `return` 前叠加塑形分（照抄 [reward.py:L154-L159](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L154-L159)）：
+shaping = RewardFunctionRegistry.get("common_gen_repeat_penalty", {})
+# 复刻 CommonGen 数据池的 prompt 模板：prefix + 概念词 + '.'
+prompt = "generate a sentence with: fire bank."
+cases = [
+    "a house on the river bank caught fire",    # 正常生成
+    "generate a sentence with: fire bank",       # 复读 prompt
+    "the fire spread to the bank of the river",  # 正常生成（概念词未连排出现）
+]
+for gen in cases:
+    print(repr(gen), "->", shaping(None, None, make_obs(prompt, gen), True))
+```
 
-   ```python
-   reward = metric_dict["lexical/sacrebleu"][1]
-   if self._shaping_fn is not None:
-       aux = self._shaping_fn(current_observation, action,
-                              next_observation, done, meta_info)
-       reward = reward + aux
-   return reward
-   ```
-
-3. 用两个假 Observation 对比验证。塑形函数要求 prompt 含 `generate a sentence with: ` 前缀：
-
-   ```python
-   # 示例代码
-   from rl4lms.envs.text_generation.reward import CommonGenPenaltyShapingFunction
-
-   shaping = CommonGenPenaltyShapingFunction()
-
-   obs_bad = Observation(None, None, "generate a sentence with: dog, cat.",
-                         None, None, "generate a sentence with: dog, cat.",
-                         ["a dog chases a cat"], None, None, None, None)
-   obs_good = Observation(None, None, "generate a sentence with: dog, cat.",
-                          None, None, "a dog chases a cat",
-                          ["a dog chases a cat"], None, None, None, None)
-
-   print("作弊文本:", shaping(None, None, obs_bad, True))    # 预期 -1
-   print("干净文本:", shaping(None, None, obs_good, True))   # 预期 0
-   ```
-
-4. 再把 `RewardFunctionRegistry.get("my_sacrebleu", {"shaping_fn": "common_gen_repeat_penalty"})` 拿到的实例对两个 Observation 各打一次分，对比有无塑形时的奖励差。
-
-**观察现象**：作弊文本（复读 prompt）的塑形分为 `-1`，最终奖励 = 指标分 − 1，很可能为负；干净文本塑形分为 0，奖励不变。**塑形只改变作弊样本的排序，不动正常样本**。
-
-**预期结果**：第 3 步打印 `-1` 与 `0`。第 4 步两组奖励的差恰好为 1。精确数值**待本地验证**。
-
-**常见坑**：塑形分数没有被 clip 到 [0,1]——叠加后总奖励可以越界（甚至为负）。RL4LMs 不约束奖励范围，但 SB3 的 `norm_reward` / 优势归一化会统一处理尺度（u5-l3 再展开）。
+1. 实践目标：亲眼确认塑形函数只在 `done` 时打分，且能识别复读式作弊。
+2. 操作步骤：保存并运行上述示例代码；再追加一行 `print(shaping(None, None, make_obs(prompt, cases[0]), False))`。
+3. 需要观察的现象：三个 `done=True` 的分数，以及一个 `done=False` 的分数。
+4. 预期结果：第二段（复读 prompt）得 -1，第一、三段得 0；`done=False` 恒为 0。具体行为**待本地验证**。
+5. 进阶一步（不改源码）：抄一份 [t5_ppo.yml:L7-L17](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/scripts/training/task_configs/common_gen/t5_ppo.yml#L7-L17) 的 `reward_fn` 块到你的笔记，把 `id` 换成 `rouge_combined`，保留 `shaping_fn`，检查两个类的构造函数签名（[reward.py:L209-L218](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L209-L218)）确认这个 YAML 是合法的。
 
 #### 4.2.5 小练习与答案
 
-**练习 1**：`shaping_fn` 在主奖励里是字符串还是实例？在哪一步完成转换？
+**练习 1**：塑形函数为什么必须也满足 `RewardFunction` 契约？主奖励在哪里调用它？
 
-**答案**：YAML 里写字符串；主奖励的**构造函数**里经 `RewardFunctionRegistry.get(shaping_fn, {})` 转成实例并缓存到 `self._shaping_fn`。转换只发生一次（装配时），训练中每步直接调用实例。
+> **答案**：因为主奖励用与契约完全一致的五参数 `(current_observation, action, next_observation, done, meta_info)` 调用它并在 `done` 时把分数相加（[reward.py:L154-L158](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L154-L158)）。同一契约意味着任何注册过的奖励都能直接当塑形函数注入，无需新机制。
 
-**练习 2**：塑形函数可以自己再嵌套一个塑形函数吗？从代码结构看为什么？
+**练习 2**：把 `shaping_fn` 配成一个未注册的 id，会在什么时候、以什么方式报错？
 
-**答案**：结构上完全可以——`CommonGenPenaltyShapingFunction` 继承的正是 `RewardFunction`，与主奖励是同一个契约、同一张注册表，理论上没有阻止再挂一层 `shaping_fn` 的机制。但内置塑形函数没有实现这条接线，真要嵌套得自己加。这体现了"契约即接口"设计的扩展弹性。
+> **答案**：在 Trainer 装配阶段构造主奖励时就报错——`RewardFunctionRegistry.get` 对未知 id 直接 `KeyError`（`_registry[reward_fn_id]`，见 [registry.py:L138-L142](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/registry.py#L138-L142)）。训练尚未开始，这是 u1-l3「id 拼错在装配阶段即报错」的又一例。
 
-**练习 3**：`CommonGenPenaltyShapingFunction` 为什么在 `done=False` 时也返回 0，而不是每步都检查？
+**练习 3**：`CommonGenPenaltyShapingFunction` 中 `prompt_text.split(prefix)[1][:-1]` 依赖什么隐式约定？如果数据池换了 prompt 前缀、奖励没改，会怎样？
 
-**答案**：泄漏判定针对的是**完整生成文本**（`context_text` 只有到 episode 结束才完整），且主指标奖励本身是稀疏的——中间步总分已经是 0，塑形再返回非零反而会把稀疏奖励变成密集奖励，改变奖励结构。保持"done 时一次性判定"与主奖励的时间对齐。
+> **答案**：依赖 CommonGen 数据池「`prefix`（恰为 `"generate a sentence with: "`）+ 概念词 + 结尾句号」的 prompt 构造，`[:-1]` 去的正是那个句号。若 prompt 不含该前缀，`split(prefix)` 只有一个元素，取 `[1]` 直接 `IndexError`；若前缀变了而奖励没同步，要么崩溃、要么提取到错误的概念串——这是数据池与奖励之间的隐式契约，接入新任务时必须一起维护。
 
 ### 4.3 批式奖励与 -inf 占位回填机制
 
 #### 4.3.1 概念说明
 
-现在回答本讲最有趣的问题：`BatchedRewardFunction` 为什么存在？
+4.1 的奖励都是「一次给一条转移打分」。但有一类奖励天然面向**一批文本**：
 
-普通奖励的调用时机是 `env.step`——一次一个环境、一步一个动作。这对廉价的词面指标（ROUGE、METEOR）没问题，但对**两类奖励是灾难**：
+- **学习型奖励**（u3-l4 详讲）：要过一遍 GPU 分类器，逐条推理浪费且慢，批推理才高效；
+- **SPICE / CIDEr**（`SpiderRewardFunction`）：SPICE 要跑语义解析器、CIDEr 的 TF-IDF 统计依赖语料，整批算更合理；
+- **意图分类奖励**（`IntentAccuracy`，daily_dialog 任务）：同样是模型批推理。
 
-1. **带神经网络/大模型的奖励**：意图分类器、BLEURT、BERTScore。它们的前向开销主要在模型调用上，逐条调用无法吃满 GPU 的批处理能力；
-2. **天然按批设计的指标**：SPICE/CIDEr 这类图像描述指标内部要做跨样本的语料统计。
+矛盾在于调用时机：gym 的 `env.step` 是逐步调用的，一次只见一个转移，而批式奖励需要「攒够一批再算」。RL4LMs 的解法是**两阶段「占位 + 回填」**：
 
-而 rollout 阶段（u5-l1 将精读）本来就是把 `n_envs` 个环境并行跑完一整段 episode 的——**一个 rollout 里的所有 (prompt, 生成文本) 都已经躺在 `TransitionInfo` 里了**，等 episode 结束后一次性喂给奖励函数才是自然姿势。
+1. **占位阶段**：`TextGenEnv.step` 检查奖励函数是否是 `BatchedRewardFunction`，是的话不调用它，先塞一个哨兵值 `-inf`（代码注释写着 `will be overridden later`）；
+2. **回填阶段**：rollout 把整批 episode 采完后，`alg_wrappers.compute_batched_rewards` 收集所有转移的 `(prompt, 生成, 参考, done, meta_info)`，**一次性**调用批式奖励，再覆写每个转移里暂存的奖励。
 
-问题来了：`env.step` 必须当场返回一个 reward（gym 接口不许返回"待定"）。解法分两拍：
-
-- **step 拍**：占位。检测到批式奖励函数，直接返回 `-inf`；
-- **rollout 拍**：回填。整批 episode 结束后，把所有转移的文本收集起来、一次调用奖励函数、按位置把真分数写回每个转移。
-
-`-inf` 而不是 `0` 的选择颇有讲究（`env.py:L132` 的注释只写了 `will be overridden later`，以下是笔者的解读）：0 是一个**合法**的奖励值，如果回填逻辑因故没执行，0 会静默混进训练信号，你永远发现不了；而 `-inf` 是"毒药值"，一旦漏回填，它会在 GAE、优势归一化或日志里立刻爆出 `-inf`/`nan`，让错误**显性失败**。占位值的本质是断言："这个数字绝对不该被当成真奖励使用"。
+为什么占位值选 `-inf` 而不是 0？因为 0 是一个完全合法的稀疏奖励值——万一回填逻辑被遗漏，0 会无声混进训练；而 `-inf` 一旦泄漏进 buffer 与 GAE，会立刻以 NaN/异常的形式暴露。这套代码里「数值出问题尽早炸」是普遍风格，例如 rollout 阶段对参考模型 log-prob 就有 `torch.isfinite` 断言（[rl4lms/envs/text_generation/alg_wrappers.py:L232-L235](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/alg_wrappers.py#L232-L235)）。
 
 #### 4.3.2 核心流程
 
-批式奖励的完整数据流：
+完整数据流（对照 u5-l1 的 rollout 链路，本讲只取奖励相关部分）：
 
-```
-rollout（alg_wrappers.generate_batch）
-  ├─ 每步：alg 生成动作 → env.step(actions)
-  │     └─ isinstance(reward_fn, BatchedRewardFunction)？
-  │           ├─ 否 → 正常打分（4.1 套路）
-  │           └─ 是 → reward = -inf（占位）
-  │     └─ TransitionInfo(task_reward=-inf, total_reward=-inf+kl, info=...)
-  ├─ 所有 episode 结束
-  └─ _add_to_buffer
-        └─ isinstance(reward_fn, BatchedRewardFunction)？
-              └─ compute_batched_rewards(全部转移, reward_fn)
-                    ├─ 收集每个转移的 prompt/gen/ref/done/meta_info
-                    ├─ 一次调用：rewards = reward_fn(五个平铺列表)
-                    └─ 逐转移回填：
-                        task_reward  = rewards[i]
-                        total_reward = rewards[i] + kl_reward[i]
-        └─ （回填完毕后）才进入 1-D 扁平 buffer 与 GAE
+```text
+generate_batch 的每一步
+   │
+   ├─ env.step(actions) ──► 奖励函数是批式？──是──► reward = -inf（占位）
+   │                                    └─否──► 正常调用 RewardFunction
+   │
+   └─ TransitionInfo(task_reward=-inf, kl_reward=…, info=…)
+      暂存进 episode_wise_transitions
+                │  （一批 episode 全部采完、准备写 buffer 时）
+                ▼
+_add_to_buffer
+   ├─ isinstance(self.reward_fn, BatchedRewardFunction)？
+   │     └─ 是 ──► compute_batched_rewards：
+   │           收集全部转移的 (prompt, gen, ref, done, meta_info)
+   │           ──► 一次性调用批式奖励 ──► 逐转移覆写
+   │              task_reward = reward
+   │              total_reward = reward + kl_reward
+   ├─ 之后才 rollout_buffer.add(total_reward)     ← -inf 永远进不了 buffer
+   └─ ep_rew 统计也在覆写之后                     ← 日志同样干净
 ```
 
-**契约要点**（务必记住）：`compute_batched_rewards` 会把**全部**转移（含非 done 步）都收集起来传给奖励函数，因此**批式奖励函数必须返回与输入等长的分数序列，非 done 步填 0**。一旦长度对不上，回填用的 `zip` 会按位置错配——4.3.3 会看到仓库里恰好有一个内置类踩着这条线。
+其中的奖励合成关系（KL 奖励在 rollout 每一步已经算好并存进转移，回填时直接复用，详见 u5-l2）：
+
+\[ r^{kl}_t = -\beta \cdot \big(\log \pi_\theta(a_t \mid s_t) - \log \pi_{\text{ref}}(a_t \mid s_t)\big), \qquad r^{total}_t = r^{task}_t + r^{kl}_t \]
+
+**长度对齐契约**（自己实现批式奖励时最重要的一条）：`compute_batched_rewards` 用 `zip(indices, rewards)` 把返回的分数对回各转移的位置，所以**主奖励的返回序列必须与输入列表等长**——非 `done` 的位置填 0，`done` 的位置填真实分数。
 
 #### 4.3.3 源码精读
 
-**第一站：占位的发生地**。[rl4lms/envs/text_generation/env.py:L118-L132](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/env.py#L118-L132)：
+**批式契约。** [rl4lms/envs/text_generation/reward.py:L48-L65](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L48-L65) 定义 `BatchedRewardFunction`：输入是四个等长列表（`prompt_texts`、`gen_texts`、`ref_texts`、`dones`，另有 `meta_infos`），输出是分数列表。与 4.1 的单条契约对照着看：单条契约的「一次一个转移」变成了「一次一批转移」。
+
+**占位点。** [rl4lms/envs/text_generation/env.py:L104-L144](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/env.py#L104-L144) 的 `step` 中，奖励分支只有六行：
 
 ```python
-# compute reward
+# 出自 rl4lms/envs/text_generation/env.py:L119-L132
 if not isinstance(self.reward_function, BatchedRewardFunction):
     reward = (
-        None
-        if self.reward_function is None
-        else self.reward_function(
-            previous_obs, action, self.__current_obs, done,
-            self.__current_obs.meta_info,
-        )
+        None if self.reward_function is None
+        else self.reward_function(previous_obs, action, self.__current_obs,
+                                   done, self.__current_obs.meta_info)
     )
 else:
     reward = -inf  # will be overridden later
 ```
 
-- `-inf` 来自文件第一行 `from cmath import inf`（[env.py:L1](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/env.py#L1)），即 Python 的负无穷浮点数；
-- **判定完全靠 `isinstance`**：同一个 `reward_function` 对象在 env 和 rollout 两端各查一次类型，两端必须一致——它们查的都是同一个 ABC `BatchedRewardFunction`，所以天然一致；
-- 普通分支里 `reward_function is None` 时返回 `None`——这给了"无奖励纯 KL 训练"一类用法留了口子（但 rollout 侧对 `None` 的处理需另行确认，待确认）。
+`-inf` 来自文件第一行 `from cmath import inf`（[env.py:L1](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/env.py#L1)，`cmath.inf` 等价于 `float("inf")`，是个普通浮点数）。同时 `step` 把每个转移的原始文本都装进 `info` 字典（[env.py:L135-L142](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/env.py#L135-L142)）：`output`（当前生成文本）、`prompt_text`、`reference_text`、`meta_info` 等——这些正是回填阶段要收集的原料。
 
-**第二站：占位值的去向**。rollout 循环里 [rl4lms/envs/text_generation/alg_wrappers.py:L241-L261](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/alg_wrappers.py#L241-L261)：
+**暂存。** rollout 每步拿到 `-inf` 后并不丢掉，而是连同 KL 奖励等一起存进 `TransitionInfo`（数据类定义在 [rl4lms/envs/text_generation/alg_wrappers.py:L26-L40](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/alg_wrappers.py#L26-L40)，其中 `task_reward`、`total_reward`、`kl_reward` 是三个独立的奖励字段）。构造现场在 [alg_wrappers.py:L241-L275](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/alg_wrappers.py#L241-L275)：`env.step` 返回的 `rewards[env_ix]`（此时是 `-inf`）存为 `task_reward`。另外，包装器在初始化时通过 `self.reward_fn = self.env.get_attr("reward_function", 0)[0]`（[alg_wrappers.py:L122](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/alg_wrappers.py#L122)）从向量化环境里取回同一个奖励函数实例，供回填时做 `isinstance` 判断。
 
-```python
-new_obs, rewards, dones, infos = self.env.step(actions)
-...
-total_rewards = rewards + kl_rewards.cpu().numpy()    # -inf + kl = -inf
-...
-transtion = TransitionInfo(
-    ...
-    task_reward=rewards[env_ix],       # 占位值先入转移
-    total_reward=total_rewards[env_ix],
-    ...
-    kl_reward=kl_rewards.cpu().numpy()[env_ix],
-    info=infos[env_ix],
-)
-```
-
-此时 `TransitionInfo`（定义在 [alg_wrappers.py:L26-L40](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/alg_wrappers.py#L26-L40)）里 `task_reward` 和 `total_reward` 都是 `-inf`，但 `kl_reward`、`info` 里都是真值。`info` 字典（prompt、生成文本、参考文本，见 [env.py:L135-L142](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/env.py#L135-L142)）就是稍后回填时要用的"原料包"。
-
-**第三站：回填本体**。[rl4lms/envs/text_generation/alg_wrappers.py:L57-L88](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/alg_wrappers.py#L57-L88)：
+**回填本体。** [rl4lms/envs/text_generation/alg_wrappers.py:L57-L87](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/alg_wrappers.py#L57-L87) 的 `compute_batched_rewards` 分三步：
 
 ```python
-def compute_batched_rewards(episode_wise_transitions, reward_fn):
-    # first collect all the prompts, ref and gen texts
-    prompts, reference_texts, generated_texts = [], [], []
-    is_dones, indices, meta_infos = [], [], []
-    for env_ix, transitions in enumerate(episode_wise_transitions):
-        for trans_ix, transition in enumerate(transitions):
-            ...
-            prompts.append(info["prompt_text"])
-            reference_texts.append(info["reference_text"])
-            generated_texts.append(info["output"])
-            is_dones.append(done)
-            meta_infos.append(info["meta_info"])
-            indices.append((env_ix, trans_ix))
-
-    # compute rewards all at once
-    rewards = reward_fn(prompts, generated_texts, reference_texts,
-                        is_dones, meta_infos)
-
-    # override the rewards in transitions
-    for (env_ix, trans_ix), reward in zip(indices, rewards):
-        episode_wise_transitions[env_ix][trans_ix].task_reward = reward
-        episode_wise_transitions[env_ix][trans_ix].total_reward = (
-            reward + episode_wise_transitions[env_ix][trans_ix].kl_reward
-        )
-```
-
-三个关键点：
-
-- **收集范围是全部转移**（不只是 done 步），`indices` 记录每条分数的 (env, step) 坐标；
-- **一次调用**打完整批——这就是批式的全部收益；
-- **`zip(indices, rewards)` 按位置配对**：奖励函数返回多长，就回填前多少条。长度一致时正确；**长度不足时，前 k 条转移会被错误地填上别处的分数，其余永远停在 `-inf`**。这是批式契约最脆的地方。
-
-**第四站：触发时机**。[rl4lms/envs/text_generation/alg_wrappers.py:L290-L295](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/alg_wrappers.py#L290-L295)：
-
-```python
-def _add_to_buffer(self, rollout_buffer, episode_wise_transitions, rollout_info):
-    # if the reward function is batchable, we override the rewards here
-    if isinstance(self.reward_fn, BatchedRewardFunction):
-        compute_batched_rewards(episode_wise_transitions, self.reward_fn)
-```
-
-回填发生在"episode 级转移列表 → 1-D 扁平 rollout buffer"的**临界点之前**：先修好分数，再进 buffer、算 GAE。顺序保证了 buffer 里永远不会有 `-inf`。
-
-**第五站：契约的正反两例**。
-
-正面——[LearnedBatchedRewardFunction，rl4lms/envs/text_generation/reward.py:L318-L367](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L318-L367)：
-
-```python
-rewards = torch.zeros(len(prompt_texts))     # 先建全 0（长度对齐！）
-...
-if done:
-    gens.append(...); indices_with_done.append(ix)
-...
-rewards[indices_with_done] = scores          # 只改 done 下标
-return rewards
-```
-
-先 `zeros(len(输入))` 保证长度，再只对 done 下标写真分数、其余保持 0——**0 正是稀疏奖励下非 done 步的合法值**。`SpiderRewardFunction`（[reward.py:L371-L434](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L371-L434)，SPICE + CIDEr 加权，[L420-L422](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L420-L422)）和 `IntentAccuracy`（[reward.py:L608-L659](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L608-L659)，[L632](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L632) 同样 `np.zeros(len(gen_texts))`）都遵守同一写法。
-
-反面——[BatchedCommonGenPenaltyShapingFunction，rl4lms/envs/text_generation/reward.py:L98-L123](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L98-L123)：
-
-```python
-scores = []
-for done, prompt_text, gen_text in zip(dones, prompt_texts, gen_texts):
-    if done:
+# 出自 rl4lms/envs/text_generation/alg_wrappers.py:L67-L87（节选）
+for env_ix, transitions in enumerate(episode_wise_transitions):
+    for trans_ix, transition in enumerate(transitions):
+        prompts.append(info["prompt_text"])          # ① 收集全部转移的原料
         ...
-        scores.append(penalty_score)
-return scores          # 长度 = done 条数，不是输入长度！
+# compute rewards all at once
+rewards = reward_fn(prompts, generated_texts, reference_texts, is_dones, meta_infos)
+# override the rewards in transitions
+for (env_ix, trans_ix), reward in zip(indices, rewards):   # ② 一次调用
+    episode_wise_transitions[env_ix][trans_ix].task_reward = reward   # ③ 覆写
+    episode_wise_transitions[env_ix][trans_ix].total_reward = (
+        reward + episode_wise_transitions[env_ix][trans_ix].kl_reward)
 ```
 
-它**只对 done 条目追加**，返回列表比输入短。当它作为 `SpiderRewardFunction` 的 `shaping_fn` 被调用时（[reward.py:L424-L432](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L424-L432)，与 `indices_with_done`、done-only 分数一起 `zip`）三个列表都是"done-only"长度，对得上；但假如有人把它直接配成 `reward_fn.id`（它确实注册在 [registry.py:L128](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/registry.py#L128)），`compute_batched_rewards` 传给它的是**全部**转移，返回的短列表会在 `zip(indices, rewards)` 处错位回填。结论：**"done-only 返回"的写法只能当塑形函数用；当主奖励必须返回全长度**。写自己的批式奖励时，永远从 `zeros(len(...))` 开始。
+注意 ③ 中 `total_reward` 用的是**转移里已存的 `kl_reward`** 现场重加，不重算 KL。
+
+**触发时机与顺序保障。** [rl4lms/envs/text_generation/alg_wrappers.py:L290-L295](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/alg_wrappers.py#L290-L295)：`_add_to_buffer` 一进来就检查 `isinstance(self.reward_fn, BatchedRewardFunction)` 并调用回填。此后才是逐转移 `total_reward += transition.task_reward` 累计 `ep_rew`（[alg_wrappers.py:L297-L303](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/alg_wrappers.py#L297-L303)）和 `rollout_buffer.add(transition.total_reward, ...)`（[alg_wrappers.py:L312-L321](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/alg_wrappers.py#L312-L321)）——**回填严格先于进 buffer 与统计**，所以 `-inf` 既不会污染 GAE，也不会污染日志里的 `ep_rew`。
+
+**批式塑形的「短返回」设计。** [rl4lms/envs/text_generation/reward.py:L98-L123](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L98-L123) 的 `BatchedCommonGenPenaltyShapingFunction` 是 4.2 塑形函数的批式版：只把 `done` 的样本 append 进结果，**返回长度等于 done 的个数而不是输入长度**。它不违反长度对齐契约，因为它从不当主奖励、只被 `SpiderRewardFunction` 内部消费——[reward.py:L424-L432](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L424-L432) 里 `aux_scores` 与 `indices_with_done` 逐位置 zip，两边都是「done 子集」的长度，恰好对齐。读源码时要能看出这两个 `zip` 的对齐是**成对设计**：塑形函数省掉了非 done 位置的 0，消费方就按 done 索引来取。
+
+**批式主奖励的标准写法。** [rl4lms/envs/text_generation/reward.py:L371-L434](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L371-L434) 的 `SpiderRewardFunction` 是最佳参考：先 `rewards = torch.zeros(len(prompt_texts))` 开一个**等长**容器，收集 `done` 样本的位置索引（L404-L411），批式调用 SPICE/CIDEr 拿到**句子级**分数（L413-L422），加塑形分后按索引写回（L429-L432）。而 [reward.py:L318-L367](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L318-L367) 的 `LearnedBatchedRewardFunction` 是同构的 GPU 版：收集 done 样本 → 一次批推理 → `rewards[indices_with_done] = scores`。
+
+顺带看一个「内置塑形」的批式奖励：[rl4lms/envs/text_generation/reward.py:L608-L659](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L608-L659) 的 `IntentAccuracy`（daily_dialog 任务）把「意图分类器准确率」与「METEOR 自动奖励」按系数组合在同一个批式 `__call__` 里——它不靠注入 `shaping_fn`，而是把塑形逻辑写死在类内部（细节留待 u3-l4）。
 
 #### 4.3.4 代码实践
 
-**目标**：为 4.1.4 的 SacreBLEU 奖励写一个批式版本，遵守长度对齐契约；然后在 `TextGenEnv.step` 上亲眼看到 `-inf` 占位。
+**实践：给 4.1 的 SacreBLEU 奖励写批式版本，并在 `TextGenEnv.step` 上验证 `-inf` 占位。**
 
-**步骤**：
+第一步，仿照 `BatchedCommonGenPenaltyShapingFunction` 与 `SpiderRewardFunction` 的「done 收集 + 等长容器 + 按索引写回」写法，实现批式版本：
 
-1. 实现批式版本（**示例代码**）。注意 4.1.5 练习 1 埋的伏笔在这里兑现：批量打分时 `SacreBLEUMetric` 只有**语料级**分数（句子级为 `None`），无法给每条 done 样本不同的分——示例中把这个限制显式写出来：
+```python
+# 示例代码：batched_sacrebleu_reward.py（学习用脚本，不是仓库原有代码）
+from typing import Any, Dict, List
 
-   ```python
-   # 示例代码
-   from typing import Any, Dict, List
-   from rl4lms.envs.text_generation.metric import SacreBLEUMetric
-   from rl4lms.envs.text_generation.reward import BatchedRewardFunction
+import numpy as np
 
-
-   class BatchedSacreBLEURewardFunction(BatchedRewardFunction):
-       def __init__(self, **metric_args) -> None:
-           super().__init__()
-           self._metric = SacreBLEUMetric(**metric_args)
-
-       def __call__(
-           self,
-           prompt_texts: List[str],
-           gen_texts: List[str],
-           ref_texts: List[List[str]],
-           dones: List[bool],
-           meta_infos: List[Dict[str, Any]] = None,
-       ) -> List[float]:
-           # 契约：长度必须等于输入，非 done 一律 0
-           rewards = [0.0] * len(gen_texts)
-           done_ixs = [ix for ix, d in enumerate(dones) if d]
-
-           if len(done_ixs) > 0:
-               done_gens = [gen_texts[ix] for ix in done_ixs]
-               done_refs = [ref_texts[ix] for ix in done_ixs]
-               metric_dict = self._metric.compute(None, done_gens, done_refs)
-               # 限制说明：sacreBLEU 只有语料级分数（individual=None），
-               # 批量时所有 done 样本只能共享同一个（均值）分数。
-               # 需要逐条分数时，应换用提供 individual 分数的指标
-               # （如 metric.py 的 BERTScoreMetric），或退回非批式实现。
-               corpus_score = metric_dict["lexical/sacrebleu"][1]
-               for ix in done_ixs:
-                   rewards[ix] = corpus_score
-           return rewards
+from rl4lms.envs.text_generation.metric import SacreBLEUMetric
+from rl4lms.envs.text_generation.reward import BatchedRewardFunction
 
 
-   from rl4lms.envs.text_generation.registry import RewardFunctionRegistry
-   RewardFunctionRegistry.add("my_sacrebleu_batched", BatchedSacreBLEURewardFunction)
-   ```
+class MyBatchedSacreBLEURewardFunction(BatchedRewardFunction):
+    """SacreBLEU 的批式奖励（示例代码）。
 
-2. 构造一个使用批式奖励的 `TextGenEnv`，随机步进，观察 reward（**示例代码**）：
+    长度对齐契约：返回序列与输入等长，非 done 位置为 0。
+    注意：SacreBLEUMetric 只产出语料级分数（句子级槽位为 None），
+    因此对每个 done 样本单独调用一次——单条输入的语料级分数即该样本分数。
+    """
 
-   ```python
-   # 示例代码
-   import random
-   from transformers import AutoTokenizer
-   from rl4lms.envs.text_generation.env import TextGenEnv
-   from rl4lms.envs.text_generation.test_datapool import TestTextGenPool
+    def __init__(self, **args) -> None:
+        super().__init__()
+        self._metric = SacreBLEUMetric(**args)
 
-   tokenizer = AutoTokenizer.from_pretrained("gpt2")   # 需联网/本地缓存
-   pool = TestTextGenPool.prepare(split="train",
-                                  prompt="generate a sentence with: dog, cat")
-   samples = [pool[ix] for ix in range(len(pool))]      # [(sample, 1.0), ...]
+    def __call__(self, prompt_texts: List[str], gen_texts: List[str],
+                 ref_texts: List[List[str]], dones: List[bool],
+                 meta_infos: List[Dict[str, Any]] = None) -> List[float]:
+        rewards = np.zeros(len(prompt_texts))          # 等长容器
+        for ix, (prompt, gen, ref, done) in enumerate(
+            zip(prompt_texts, gen_texts, ref_texts, dones)
+        ):
+            if done:                                   # 只给 done 的转移打分
+                metric_dict = self._metric.compute([prompt], [gen], [ref])
+                rewards[ix] = metric_dict["lexical/sacrebleu"][1]
+        return rewards.tolist()
+```
 
-   env = TextGenEnv(
-       tokenizer=tokenizer,
-       reward_function=BatchedSacreBLEURewardFunction(),
-       samples=samples,
-       max_episode_length=10,
-       terminate_on_eos=True,
-   )
+第二步，构造一个不经过训练器的 `TextGenEnv`，验证占位与回填：
 
-   obs = env.reset()
-   random.seed(0)
-   for t in range(10):
-       action = random.randrange(0, tokenizer.vocab_size)
-       obs, reward, done, info = env.step(action)
-       print(f"step {t}: reward={reward}, done={done}")
-       if done:
-           break
-   ```
+```python
+# 示例代码：env_inf_demo.py（学习用脚本，不是仓库原有代码）
+import math
 
-3. 对照实验：把 `reward_function` 换成 4.1.4 的 `SacreBLEURewardFunction()`（非批式），重跑一遍，对比 reward 打印值。
+from transformers import AutoTokenizer
 
-**观察现象**：
+from rl4lms.data_pools.text_generation_pool import Sample
+from rl4lms.envs.text_generation.env import TextGenEnv
+from batched_sacrebleu_reward import MyBatchedSacreBLEURewardFunction
 
-- 第 2 步中**每一步** `reward` 都打印 `-inf`——你的批式函数一次都没被 `env.step` 调用，它只负责占位。这正是 `env.py:L119` 的 `isinstance` 分支；
-- `done=True` 的那一步 reward 依然是 `-inf`（占位与 done 无关）；
-- 第 3 步对照实验里，非 done 步打印 `0`（稀疏），若随机动作恰好抽到 EOS 且 `terminate_on_eos=True`，done 步会打印一个真分数。
+tokenizer = AutoTokenizer.from_pretrained("gpt2")
+reward_fn = MyBatchedSacreBLEURewardFunction()
 
-**预期结果**：批式版每步 `-inf`；非批式版非 done 步为 `0`。由于随机动作几乎不会恰好抽中 EOS，两种情况大概率都走"步数上限终止"路径。完整回填路径（`-inf` → 真分数）需跑真实训练（n_envs、策略、rollout 全套），留待 u5-l1 的实践中验证，此处**待本地验证**。
+# TextGenEnv 期望的 samples 是 (Sample, weight) 元组的列表
+# （训练侧的来源见 training_utils.py:L70-L76，权重来自数据池 __getitem__ 的 1.0）
+samples = [
+    (Sample(id=str(ix),
+            prompt_or_input_text="generate a sentence with: fire bank",
+            references=["a house on the river bank caught fire"]), 1.0)
+    for ix in range(4)
+]
+env = TextGenEnv(tokenizer=tokenizer, reward_function=reward_fn,
+                 samples=samples, max_episode_length=10, terminate_on_eos=True)
 
-**常见坑**：`TestTextGenPool`（即 `dummy_pool`，[test_datapool.py:L4-L12](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/test_datapool.py#L4-L12)）的样本 `references=[]`——用它做**指标**奖励的端到端训练会因空参考而报错；本实践不受影响，因为占位模式下奖励函数根本不被调用。
+infos, dones = [], []
+obs = env.reset()
+done = False
+while not done:
+    action = int(env.action_space.sample())   # 随机 token id，只为观察奖励占位
+    obs, reward, done, info = env.step(action)
+    print(f"done={done}  reward={reward}")
+    assert reward == -math.inf, "批式奖励在 env.step 中应恒为 -inf 占位"
+    infos.append(info)
+    dones.append(done)
+
+# 手工模拟 alg_wrappers.compute_batched_rewards 的回填（对照 alg_wrappers.py:L67-L87）
+prompts = [info["prompt_text"] for info in infos]
+gens = [info["output"] for info in infos]
+refs = [info["reference_text"] for info in infos]
+backfilled = reward_fn(prompts, gens, refs, dones)
+print("回填后的奖励序列：", backfilled)
+```
+
+1. 实践目标：验证「`env.step` 恒返回 `-inf` → 整批收集 → 一次性打分 → 按 zip 回填」这条链路的每一环。
+2. 操作步骤：先跑 `env_inf_demo.py`（依赖 `batched_sacrebleu_reward.py`）。
+3. 需要观察的现象：循环里每一步 `reward` 都是 `-inf`；`max_episode_length=10` 时 episode 恰在第 10 步结束（随机动作几乎不会命中 EOS，所以走的是步数上限终止）；最后的回填序列只有末位非 0。
+4. 预期结果：10 个 `-inf`，随后 `backfilled` 形如 `[0.0, 0.0, ..., 0.0, 0.xx]`（只有 `done=True` 的末位拿到 sacreBLEU 分数，随机生成的文本分数会很低）。具体数值**待本地验证**。
+5. 思考题（做完再看 4.3.5 答案）：如果把 `MyBatchedSacreBLEURewardFunction` 换成 4.1 的非批式版本再跑，`env.step` 的行为会怎么变？
 
 #### 4.3.5 小练习与答案
 
-**练习 1**：如果把 `BatchedCommonGenPenaltyShapingFunction` 直接配置为 `reward_fn.id`，`compute_batched_rewards` 里会发生什么？
+**练习 1**：占位值为什么选 `-inf` 而不是 0？
 
-**答案**：它返回的列表只含 done 条目的分数（长度 < 输入长度），`zip(indices, rewards)` 按位置配对时会把前 k 条转移（无论是否 done）错误地填上这些分数，没被覆盖到的转移则永远保持 `-inf` 并流入 buffer，引发 nan/异常。它注册在 `RewardFunctionRegistry` 里的正确用法是当 `SpiderRewardFunction` 的 `shaping_fn`（`spider` 内部把三个 done-only 列表 `zip` 在一起，长度恰好一致）。
+> **答案**：0 是合法的稀疏奖励值，回填逻辑一旦被遗漏会无声地混进 buffer、被当成真实奖励训练；`-inf` 是显式哨兵值，一旦泄漏进 GAE/训练会立刻以 NaN/异常形式暴露（`env.py:L132` 的注释 `will be overridden later` 也明示这是占位）。
 
-**练习 2**：占位值为什么选 `-inf` 而不是 `0` 或 `None`？
+**练习 2**：如果你的批式主奖励只返回了 done 样本的分数（长度小于输入长度），会发生什么？仓库里哪个类就是这样却不出错的？
 
-**答案**：`0` 是合法奖励（稀疏奖励的中间步本来就是 0），回填失败时它会静默混入训练信号，无法察觉；`None` 无法与 KL 奖励相加（[alg_wrappers.py:L248](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/alg_wrappers.py#L248) 的 `rewards + kl_rewards` 会当场 TypeError）。`-inf` 是"毒药值"：可参与算术（`-inf + kl = -inf`）、又绝不可能被误认为真奖励，漏回填必在后续爆出显性错误。（对 `-inf` 动机部分为笔者解读，代码注释仅写 `will be overridden later`。）
+> **答案**：`compute_batched_rewards` 用 `zip(indices, rewards)` 对齐（[alg_wrappers.py:L83-L87](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/alg_wrappers.py#L83-L87)），zip 按短的截断——排在前面的转移拿到**错位**的分数，后面的转移保持 `-inf`。`BatchedCommonGenPenaltyShapingFunction`（[reward.py:L98-L123](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L98-L123)）就是这种「只返回 done 子集」的风格，但它只作为 `SpiderRewardFunction` 内部的塑形函数、按 done 索引 zip 消费（[reward.py:L429-L432](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L429-L432)），从不当主奖励，所以不出错。自己写主奖励必须返回等长序列。
 
-**练习 3**：回填时 `total_reward` 为什么重算为 `reward + kl_reward`，而不是直接把 `rewards` 写进去？
+**练习 3**：`-inf` 有机会污染 `rollout buffer` 或日志里的 `ep_rew` 吗？
 
-**答案**：总奖励的定义是"任务奖励 + KL 奖励"（u1-l1 讲过 KL 惩罚在算法层逐步计算）。占位阶段 `total_reward` 是 `-inf + kl = -inf`；回填时任务分换真值，KL 分保留真值，两者相加恢复正确定义。回填代码 [alg_wrappers.py:L82-L87](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/alg_wrappers.py#L82-L87) 同时重写这两个字段，正是为了保证 `task_reward`（进 `ep_rew` 日志）与 `total_reward`（进 GAE）口径一致。
+> **答案**：没有。`_add_to_buffer` 先做 `isinstance` 检查并调用 `compute_batched_rewards` 覆写（[alg_wrappers.py:L290-L295](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/alg_wrappers.py#L290-L295)），之后才累计 `ep_rew`（L303）和 `rollout_buffer.add`（L312-L321）。顺序保证回填永远发生在使用之前。
 
 ## 5. 综合实践
 
-**任务：把本讲三件套串成一条可复用的自定义奖励流水线**——"指标奖励 + 塑形 + 批式版本"，全程不依赖大型数据集。
+把三个最小模块串成一个完整闭环：**实现一对 SacreBLEU 奖励（非批式 + 批式），注册进注册表，并验证 `-inf` 占位与回填的一致性。**
 
-1. **整理代码**：把 4.1.4、4.2.4、4.3.4 的成果合并进一个模块 `my_rewards.py`（放在你自己维护的目录，不动仓库源码）：
-   - `SacreBLEURewardFunction`（非批式，支持 `shaping_fn`）；
-   - `BatchedSacreBLEURewardFunction`（批式，长度对齐）；
-   - 两行 `RewardFunctionRegistry.add(...)`。
-2. **离线单测**（不跑训练）：写一个 `python my_rewards.py` 可执行的自测入口——仿照 [reward.py:L662-L679](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L662-L679) 的 `__main__` 风格，对三个断言各打印一条结果：
-   - 非批式：done 时分数 ∈ [0,1]、非 done 为 0、带 `shaping_fn` 时作弊文本被扣 1 分；
-   - 批式：输入 4 条转移（仅第 4 条 done）时，返回长度必须为 4 且前三条为 0；
-   - 注册表：`RewardFunctionRegistry.get("my_sacrebleu", {})` 能拿回可调用实例。
-3. **环境行为验证**：用 4.3.4 第 2 步的脚本确认 `-inf` 占位。
-4. **（可选，进阶）接入真实训练**：参考 u2-l1 的 `MyDataPool` 实践，自备 10~20 条带参考答案的样本（例如把一句话任务写成"prompt=指令、references=2~3 条可接受答案"）做一个数据池并注册；复制 [scripts/training/task_configs/synthetic_generate_increasing_numbers/gpt2_ppo.yml](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/scripts/training/task_configs/synthetic_generate_increasing_numbers/gpt2_ppo.yml) 为新配置，把 `reward_fn.id` 换成 `my_sacrebleu`（或 `my_sacrebleu_batched`），`n_iters` 调到 2~3，跑通后打开结果目录的 `rollout_info.jsonl` 检查 `ep_rew` 字段存在且非 `-inf`/nan。
+**任务步骤：**
 
-验收标准：离线单测全部通过即达标；第 4 步跑通则说明你已具备"从奖励到训练"的完整接线能力。运行环境数值**待本地验证**。
+1. **实现**：完成 4.1.4 的 `MySacreBLEURewardFunction`（变体 A 包装）与 4.3.4 的 `MyBatchedSacreBLEURewardFunction`（批式版本）。
+2. **注册**：用 `RewardFunctionRegistry.add` 把它们分别注册为新 id，例如：
+
+   ```python
+   # 示例代码：register_my_rewards.py
+   from rl4lms.envs.text_generation.registry import RewardFunctionRegistry
+   from my_sacrebleu_reward import MySacreBLEURewardFunction
+   from batched_sacrebleu_reward import MyBatchedSacreBLEURewardFunction
+
+   RewardFunctionRegistry.add("my_sacre_bleu_metric", MySacreBLEURewardFunction)
+   RewardFunctionRegistry.add("my_sacre_bleu_metric_batched", MyBatchedSacreBLEURewardFunction)
+
+   assert RewardFunctionRegistry.get("my_sacre_bleu_metric", {}) is not None
+   ```
+
+   注意：注册表里已有内置 id `sacre_bleu`（[registry.py:L130](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/registry.py#L130)），`Registry.add` 会直接覆盖同名项，所以务必用新 id，避免意外顶掉内置实现。
+3. **一致性验证**：对同一条「完全命中参考」的样本，分别用非批式（手工 `Observation`、`done=True`）与批式（单元素列表、`dones=[True]`）调用，两者给出的分数应**完全相同**——这验证你对「单样本语料级 == 句子级」的理解。
+4. **占位验证**：跑 4.3.4 的 `env_inf_demo.py`，确认 `env.step` 全程 `-inf`、回填序列只有末位非 0。
+5. **（可选）接入配置**：写一个 YAML 片段 `reward_fn: {id: my_sacre_bleu_metric, args: {}}`。要端到端跑训练需要一个**有参考文本**的数据池——注意 `dummy_pool` 的样本 `references` 为空（见 [rl4lms/envs/text_generation/test_datapool.py:L4-L12](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/test_datapool.py#L4-L12)），sacreBLEU 奖励对它没有意义；可以参考 `cnn_daily_mail` + `rouge` 奖励的摘要配置思路自己组一份小配置。此步涉及下载数据集与较长训练，**待本地验证**。
+
+**验收清单：**
+
+- [ ] `done=True` 且完全命中参考时，非批式奖励 ≈ 1.0；
+- [ ] `done=False` 时非批式奖励恒为 0；
+- [ ] 非批式与批式在同一样本上分数一致；
+- [ ] 批式返回序列长度等于输入长度；
+- [ ] `env.step` 期间奖励恒为 `-inf`，回填后仅 done 位非 0；
+- [ ] 两个新 id 都能被 `RewardFunctionRegistry.get` 取到。
 
 ## 6. 本讲小结
 
-- **指标奖励的通用套路**：构造时建好指标对象 → done 时从 `Observation` 取生成文本与参考文本 → 包成 batch-of-1 调 `BaseMetric.compute` → 按 `(句子级, 语料级)` 约定取分（batch 为 1 时二者相等）→ 非 done 一律返回 0。`reward.py` 十余个奖励类共用这副骨架，差异只在指标种类与取分下标。
-- **方向与尺度要自己校准**：TER 是错误率需取补（`1 - score`）；HF 指标普遍是百分制需除以 100——包装指标前先确认"越大越好"。
-- **奖励塑形**：主奖励通过 `shaping_fn` 字符串参数从同一张 `RewardFunctionRegistry` 解析出辅助惩罚实例，done 时叠加；`CommonGenPenaltyShapingFunction` 用 -1 惩罚"复读概念词/指令词"的作弊模式，且塑形函数与主奖励共用五输入契约。
-- **批式奖励的两拍设计**：`env.step` 对 `BatchedRewardFunction` 实例返回 `-inf` 占位（`env.py:L119-L132`），rollout 收完整批 episode 后由 `compute_batched_rewards` 一次调用、按 (env, step) 坐标回填 `task_reward` 并重算 `total_reward = task + kl`（`alg_wrappers.py:L57-L88`），回填完毕才进 buffer 算 GAE。
-- **长度对齐是批式契约的命门**：奖励函数必须返回与输入等长的序列、非 done 填 0（`zeros(len(...))` 起手）；"done-only 返回"的 `BatchedCommonGenPenaltyShapingFunction` 只能当塑形函数，直接当主奖励会在 `zip` 处错位。
-- **奖励与评估共用指标层**：`metric.py` 的 `BaseMetric` 实现既被 `reward.py` 包装成训练信号，也被下一讲的评估管线用来选最优 checkpoint——一份代码、两种消费方式。
+- **指标奖励包装套路**：奖励类包一个指标对象（`BaseMetric` 子类或直接 `load_metric`），`done` 时把 `(context_text, target_or_reference_texts)` 包成单元素批喂给指标、取一个标量；十余个内置奖励全是这一个模板，差异只在指标来源、取值槽（`[1]` 语料级 / `[0][0]` 句子级）与分数方向归一（TER 的 `1 - score`）。
+- **奖励塑形**：主奖励通过 `shaping_fn` 字符串 id 从注册表注入另一个 `RewardFunction`，`done` 时分数相加；`CommonGenPenaltyShapingFunction` 惩罚复读 prompt 的四种变体，并与数据池的 prompt 模板存在硬编码的隐式契约。
+- **批式奖励**：`BatchedRewardFunction` 契约接收四个等长列表、返回等长分数序列；`env.step` 对批式奖励先占位 `-inf`，rollout 结束后由 `compute_batched_rewards` 一次性打分并按 `zip` 回填 `task_reward` 与 `total_reward`。
+- **顺序保障**：回填严格发生在 `rollout_buffer.add` 与 `ep_rew` 统计之前，`-inf` 不会进入训练或日志；哨兵值 `-inf` 让回填遗漏这类 bug 更容易被暴露。
+- **长度对齐契约**：批式主奖励必须返回与输入等长的序列；「只返回 done 子集」的短返回风格仅适用于被按 done 索引消费的批式塑形函数（如 `SpiderRewardFunction` 内部的组合）。
 
 ## 7. 下一步学习建议
 
-本讲把"奖励从哪来"讲完了，接下来两条路自然展开：
-
-1. **u3-l3（下一讲）：评估指标与验证管线**——同样一批 `BaseMetric`，换一个消费方：`evaluate_on_samples` 如何批量生成、逐指标计算并落盘 `val_split_metrics.jsonl`。你会看到本讲刻意回避的"语料级分数 ≠ 句子级分数"问题在评估侧如何被正确处理（逐条分数列表才是选模型的依据），以及后处理器（post processor）如何把生成文本修剪后再打分。
-2. **u3-l4：学习型奖励与偏好奖励模型**——`LearnedRewardFunction`/`LearnedBatchedRewardFunction`（本讲 4.3.3 已打照面）与 `CommonGenPrefRM`：当"好"无法用规则指标定义时，用一个训出来的分类器/偏好模型当奖励，以及它是如何把偏好分、METEOR 与概念惩罚组合成批式奖励的。
-
-若想立刻看到本讲的批式回填在真实训练里跑起来，可以预习 u5-l1（rollout 主链路精读）——`generate_batch` → `_add_to_buffer` 的完整调用序正是 `-inf` 被"治好"的地方。
+- **下一讲（u3-l3）**：深入 `BaseMetric` 家族与 `evaluate_on_samples` 评估管线——本讲只把指标当「奖励的原料」，下一讲看它们在验证/测试阶段如何被批量调用、句子级分数如何落盘到 `val_split_metrics.jsonl`。
+- **u3-l4**：学习型奖励与偏好奖励模型（`LearnedRewardFunction`、`CommonGenPrefRM`），本讲 4.3 提到的 `LearnedBatchedRewardFunction` 会在那里展开。
+- **u5-l1**：rollout 主链路精读。本讲的 `compute_batched_rewards` 只是其中一环，到时候你能看到 `-inf` 从产生到回填在完整训练循环里的确切位置。
+- 建议顺带阅读 [rl4lms/envs/text_generation/reward.py:L662-L694](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/reward.py#L662-L694) 与 [rl4lms/envs/text_generation/metric.py:L722-L748](https://github.com/allenai/RL4LMs/blob/97df0bd2f7406a906206c9610aea795fbf52884c/rl4lms/envs/text_generation/metric.py#L722-L748) 的两个 `__main__` 演示——它们是仓库自带的「最小实验台」，以后调试任何指标/奖励都可以从抄这两个 demo 开始。

@@ -2,155 +2,155 @@
 
 ## 1. 本讲目标
 
-上一讲（u3-l3）我们解决了「注意力如何感知 token 顺序」——RoPE、学习式位置嵌入与 ALiBi。位置信息注入 q/k 之后，下一步就是真正计算注意力。本讲深入 `OLMoBlock.attention` 与 `_scaled_dot_product_attention` 这两个方法，学完后你应该能够：
+上一讲（u3-l3）我们解决了「注意力如何感知位置」的问题。本讲继续向下钻一层，钻到注意力计算本身。学完本讲，你应该能够：
 
-1. 说出 OLMo 注意力计算的三条分支（文档掩码 varlen / FlashAttention / PyTorch SDPA）各自的选择条件与触发场景。
-2. 理解 GQA（分组查询注意力）：`n_kv_heads` 如何让 K/V 投影变窄、KV 头如何在 SDPA 分支下用 `repeat_interleave` 复制，以及为什么 FlashAttention 不需要复制。
-3. 掌握文档掩码机制：训练数据把多个文档打包进同一个序列时，`doc_lens` / `max_doc_lens` 如何一路传递并被转换成 `flash_attn_varlen` 需要的累积长度，从而保证「文档之间互不注意」。
+1. 读懂 `OLMoBlock.attention()` 这条所有 block 共用的注意力主入口：头重排、KV Cache 拼接、bias 切片、分支分发，一条不漏。
+2. 说清 `_scaled_dot_product_attention()` 三条分支（flash_attn_varlen 文档掩码 → flash_attn_func → PyTorch SDPA）的**选择条件**，以及 `flash_attention=True` 但没装 flash-attn 包时会发生什么。
+3. 理解 GQA（分组查询注意力）：`n_kv_heads` 如何让 q 头数多于 kv 头数、`effective_n_kv_heads` 如何推断、SDPA 分支为什么必须 `repeat_interleave` 而 flash-attn 不用。
+4. 掌握文档掩码（document masking）：`doc_lens`/`max_doc_lens` 如何从数据集一路流到 `flash_attn_varlen`，从而让打包进同一个 chunk 的多篇文档互不「看见」。
 
 ## 2. 前置知识
 
-### 2.1 缩放点积注意力回顾
+本讲会用到以下概念，不熟悉的读者请先补课：
 
-注意力是「按相关性加权取值」。给定查询 \( Q \)、键 \( K \)、值 \( V \)，先算相似度矩阵、再 softmax 归一化、最后对 \( V \) 加权求和：
+- **缩放点积注意力**：这是 transformer 的核心运算，公式为
 
-\[
-\mathrm{Attention}(Q, K, V) = \mathrm{softmax}\!\left(\frac{QK^\top}{\sqrt{d_h}}\right)V
-\]
+  \[ \mathrm{Attention}(Q,K,V)=\mathrm{softmax}\!\left(\frac{QK^{\top}}{\sqrt{d_h}}+B\right)V \]
 
-其中 \( d_h \) 是每个注意力头的维度，除以 \( \sqrt{d_h} \) 是为了让点积的方差稳定在 1 附近，避免 softmax 进入梯度极小的饱和区。
+  其中 \(d_h\) 是每个注意力头的维度（head_dim，OLMo 中等于 `d_model / n_heads`），\(B\) 是加性注意力偏置（可以为空）。上一讲讲过的 causal 偏置和 ALiBi，就是以 \(B\) 的形式进入这个公式的。
+- **头（head）与 head_dim**：多头注意力把 \(d_{model}\) 维向量切成 \(n\) 个头并行计算，每个头维度 \(d_h = d_{model}/n\)。本讲大量操作「把张量在第 1 维（头维度）上重排」，请先在脑中建立 `(B, 头数, T, 头维)` 这个四维形状直觉。
+- **KV Cache**：自回归解码时，已生成 token 的 K、V 可以缓存复用，只需计算新 token 的 q/k/v。缓存大小与 **kv 头数**成正比——这正是 GQA 存在的理由。
+- **MHA / MQA / GQA 谱系**：标准多头注意力（MHA）中 q 头数 = kv 头数；多查询注意力（MQA）让所有 q 头共享 1 个 kv 头（缓存最小但质量易掉）；分组查询注意力（GQA）折中——\(g\) 个 q 头共享 1 个 kv 头。Llama 2/3 与 OLMo-2 均采用 GQA。
+- **SDPA**：`torch.nn.functional.scaled_dot_product_attention`，PyTorch 内置的融合注意力算子，会按硬件自动选后端（flash / memory-efficient / math）。
+- **FlashAttention**：通过分块（tiling）计算使注意力**从不物化** \(T\times T\) 的分数矩阵，从而把显存占用从 \(O(T^2)\) 降到 \(O(T)\)，同时减少 HBM 读写。`flash_attn_func` 处理等长定长序列，`flash_attn_varlen_func` 处理「一个 batch 里长度不一」的变长序列——后者是本讲文档掩码的主角。
+- **打包（packing）与文档边界**：预训练数据按 `chunk_size` 切块（见 u2-l2），一个 chunk 里往往装着多篇以 EOS 分隔的文档。如果不加干预，第二篇文档的 token 会「看到」第一篇文档的内容。文档掩码就是把这些跨文档的注意力也屏蔽掉。
 
-在代码层面，\( Q \)、\( K \)、\( V \) 都是四维张量：`(batch, 头数, 序列长度, 头维度)`。因果语言模型要求每个 token 只能看到自己及之前的位置，这靠「因果掩码」实现：把不允许关注的位置在 softmax 之前加上一个极大的负数（如 `torch.finfo(dtype).min`），softmax 后这些位置权重趋近 0。
-
-### 2.2 三种「头数配置」：MHA / MQA / GQA
-
-- **MHA**（多头注意力）：K/V 的头数与 Q 相同（`n_kv_heads = n_heads`），最常见。
-- **MQA**（多查询注意力）：K/V 只有 1 个头（`n_kv_heads = 1`），所有 Q 头共享一组 K/V。参数与 KV Cache 最省，但质量有损。
-- **GQA**（分组查询注意力）：折中方案，K/V 头数介于 1 与 `n_heads` 之间。每 \( g = n_{heads} / n_{kv\_heads} \) 个 Q 头组成一组，共享一个 KV 头。Llama 2 70B 等模型采用的就是 GQA。
-
-GQA 的收益体现在两处：一是 K/V 投影矩阵的参数量按比例缩小；二是推理时 KV Cache（缓存每层的 K/V 供增量解码复用，详见下一讲 u3-l6）的显存占用同样按比例缩小。
-
-### 2.3 FlashAttention 的直觉
-
-标准注意力实现要显式物化 \( T \times T \) 的注意力分数矩阵（\( T \) 为序列长度），显存开销 \( O(T^2) \)。FlashAttention 利用 GPU 显存分层（SRAM 远快于 HBM），把 Q/K/V 分块搬进 SRAM、在片上完成 softmax（通过在线 log-sum-trick 维持数值稳定），从不把完整分数矩阵写回显存，从而做到**显存 \( O(T) \)、计算加速**且**数值上与标准注意力等价**。
-
-FlashAttention 有两个常用入口：
-
-- `flash_attn_func`：处理一个规则的四维批次张量 `(B, T, nheads, headdim)`。
-- `flash_attn_varlen_func`：处理「不规则长度」的输入——把整批 token 摊平成一维 `(total_tokens, nheads, headdim)`，再用「累积长度」`cu_seqlens` 划分每段的边界。文档掩码正是用它实现的。
-
-需要注意：FlashAttention 是独立的 CUDA 包（`pip install flash-attn`，需要 GPU），它**不接受任意的注意力掩码张量**（只支持 causal 开关等少数选项）。这一点直接决定了 OLMo 的分支选择逻辑。
-
-### 2.4 本讲用到的配置字段速查
-
-| 字段（`ModelConfig`） | 默认值 | 作用 |
-|---|---|---|
-| `n_heads` | 12 | Q 的注意力头数 |
-| `n_kv_heads` | `None` | K/V 头数；`None` 表示与 `n_heads` 相同 |
-| `flash_attention` | `False` | 是否尝试使用 FlashAttention |
-| `attention_dropout` | 0.1 | 注意力权重上的 dropout 概率 |
-| `rope` | `False` | 是否使用 RoPE（上一讲） |
+另外请回忆 u3-l1 与 u3-l3 的两个结论：注意力偏置等中间量存放在普通 dict 的 `BufferCache` 中而非 `register_buffer`；causal 偏置用 `torch.finfo(dtype).min` 而非 `-inf`，防止 AMP 下产生 NaN。
 
 ## 3. 本讲源码地图
 
-| 文件 | 本讲关注的角色 |
-|---|---|
-| [olmo/model.py](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py) | 主战场：`OLMoBlock`（注意力装配线与三路分支）、`OLMoLlamaBlock`（另一种注意力实现）、`OLMo.forward`（doc_lens 的入口） |
-| [olmo/torch_util.py](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/torch_util.py) | `get_cumulative_document_lengths`（doc_lens → 累积长度）、`ensure_finite_`（-inf 兜底） |
-| [olmo/config.py](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/config.py) | `n_kv_heads`、`flash_attention` 字段与 `effective_n_kv_heads` 属性 |
-| [olmo/train.py](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/train.py) | `model_forward`：把批字典里的 `doc_lens`/`max_doc_lens` 喂给模型 |
-| [olmo/data/collator.py](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/data/collator.py)、[olmo/data/memmap_dataset.py](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/data/memmap_dataset.py) | `doc_lens` 的生产端：数据集按 EOS 切文档，collator 堆叠成批 |
-| [tests/model_test.py](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/tests/model_test.py) | `test_flash_attn`：官方如何断言「开/关 FlashAttention 等价」「mha/mqa/gqa 三档头数」 |
+| 文件 | 本讲关注的内容 |
+| --- | --- |
+| `olmo/model.py` | 主战场：`OLMoBlock.attention()`（L588-654）、`_scaled_dot_product_attention()`（L533-586）、block 的 qkv 投影与 forward、`OLMo.forward` 中 doc_lens 的处理与逐 block 透传、`OLMoLlamaBlock` 的朴素注意力实现 |
+| `olmo/config.py` | `n_kv_heads`（L252-258）、`flash_attention`（L324）、`attention_dropout`（L329）、`effective_n_kv_heads` 属性（L477-496） |
+| `olmo/torch_util.py` | `get_cumulative_document_lengths()`（L150-160）：doc_lens 到 varlen 边界的换算；`ensure_finite_()`（L81-89） |
+| `olmo/data/util.py` | `get_document_lengths()`（L122-130）：按 EOS 切出每篇文档长度 |
+| `olmo/data/collator.py` | 把各样本的 `doc_lens` 补 0 对齐并堆进批（L111-115、L133-136） |
+| `olmo/data/memmap_dataset.py` | `generate_doc_lengths` 开关下产出 `out["doc_lens"]`（L217-219） |
+| `olmo/train.py` | `Trainer.model_forward()` 把批里的 doc_lens 传给模型（L731-741） |
+| `tests/model_test.py` | 官方对 mha/mqa/gqa 与 flash-attn 的等价性断言（L202 起） |
 
 ## 4. 核心概念与源码讲解
 
-### 4.1 注意力计算：`attention()` 装配线与三路计算分支
+本讲对应三个最小模块：**注意力计算**（attention 方法与三条分支）、**GQA**（kv 头数少于 q 头数）、**文档掩码**（doc_lens 驱动的 varlen 注意力）。
+
+### 4.1 注意力计算：`OLMoBlock.attention()` 与分支分发
 
 #### 4.1.1 概念说明
 
-回忆 u3-l1：`OLMoBlock` 是所有 transformer block 的公共基类，`OLMoSequentialBlock`（融合 QKV 投影）与 `OLMoLlamaBlock`（分离 q/k/v 投影）都继承它。基类里有两个方法构成本讲的核心：
+`attention()` 是两种 block（sequential 和 llama）**共用**的注意力入口：`OLMoLlamaBlock` 继承它而不重写（重写的只是 `_scaled_dot_product_attention`）。它负责把 block forward 已经算好的 q/k/v 三份张量，加工成最终的注意力输出。它解决三件事：
 
-- **`attention()`**：一条「装配线」。它不做真正的点积计算，而是依次完成 QK 归一化（可选）、把 `(B, T, C)` 重排成 `(B, 头数, T, 头维度)`、拼接 KV Cache（`layer_past`）、施加 RoPE、整理注意力偏置，最后把「整理好的 q/k/v + 各种开关」交给下面这个方法。
-- **`_scaled_dot_product_attention()`**：真正的计算函数，内部按优先级分成三条互斥的分支——文档掩码分支（`flash_attn_varlen_func`）、普通 FlashAttention 分支（`flash_attn_func`）、PyTorch SDPA 兜底分支（`F.scaled_dot_product_attention`）。
-
-这样设计的好处：头数配置、位置编码、缓存、掩码等「装配问题」与「用哪个内核算」解耦。新增一种内核只需在 `_scaled_dot_product_attention` 里加一个分支。
+1. **形状统一**：q/k/v 进来时是 `(B, T, ·)` 的「批-序列-特征」排布，注意力算子需要「批-头-序列-头维」排布。
+2. **推理加速**：拼接上一层的 KV Cache（`layer_past`）、按需返回本层缓存（`present`）。
+3. **后端分发**：在 FlashAttention 与 PyTorch SDPA 之间选择实现，并把文档掩码参数一路带下去。
 
 #### 4.1.2 核心流程
 
-`attention()` 的执行顺序（对应 [olmo/model.py:L588-L654](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L588-L654)）：
-
-1. **可选 QK-norm**：`attention_layer_norm=True` 时对 q、k 各做一次归一化（7B 以上配置用于稳定训练，u3-l2 讲过）。
-2. **重排成多头形状**：q 按 configuração 的 `n_heads` 切，k/v 按 `effective_n_kv_heads` 切，头维度都是 `d_model // n_heads`。GQA 在这里开始显现——k/v 的头数比 q 少。
-3. **拼接 KV Cache**：若传入 `layer_past`，把历史 K/V 与当前 K/V 在序列维度（`dim=-2`）上拼接。
-4. **记录 `present`**：`use_cache=True` 时返回拼接后的完整 K/V，供增量解码复用（下一讲展开）。
-5. **施加 RoPE**（若启用）：注意这发生在 Cache 拼接**之后**——存进 Cache 的 K 是未旋转的，每次 forward 对拼接后的整段 K 重新旋转。
-6. **整理注意力偏置**：从完整的 `attention_bias` 中切出与当前 query/key 长度匹配的窗口，并转换 dtype（AMP 场景防 -inf 变 NaN）。
-7. **调用 `_scaled_dot_product_attention`**：`is_causal=attention_bias is None`——没有显式偏置时，把因果性交给内核的内置开关；有显式偏置时通过偏置表达因果性。
-8. **重组与输出投影**：`(B, 头数, T, 头维度)` → `(B, T, d_model)`，经 `attn_out` 投影。
-
-`_scaled_dot_product_attention()` 的三分支选择（伪代码）：
+`attention()` 的执行流程（每一步都对应下文源码）：
 
 ```text
-if 提供了 max_doc_len 且 cu_doc_lens:          # 分支 1：文档掩码
-    断言 flash-attn 已安装、attn_mask 为 None
-    把 (B, 头数, T, hd) 摊平成 (B*T, 头数, hd)
-    调 flash_attn_varlen_func(..., cu_doc_lens, max_doc_len, causal=...)
-elif flash_attn_func 可用 且 attn_mask 为 None:  # 分支 2：普通 FlashAttention
-    调 flash_attn_func(q, k, v, dropout_p, causal)
-else:                                           # 分支 3：PyTorch SDPA 兜底
-    若头数不一致（GQA）：repeat_interleave 复制 KV 头
-    调 F.scaled_dot_product_attention(q, k, v, attn_mask, dropout_p, is_causal)
+输入 q, k, v: (B, T, C)          # C 对 q 是 d_model；对 GQA 的 k/v 是更窄的 kv 宽度
+  1. 可选 QK-norm（attention_layer_norm 开启时对 q、k 各做一次归一化）
+  2. view + transpose → q: (B, n_heads, T, hs)；k, v: (B, n_kv_heads, T, hs)
+  3. 若 layer_past 非空：k、v 与缓存在序列维（dim=-2）上拼接
+  4. 若 use_cache：present = (k, v)，作为本层新缓存返回
+  5. 若开启 RoPE：对 q、k 施加旋转位置编码（上一讲）
+  6. 若 attention_bias 非空：按 (key_len - query_len) 切片并转换 dtype
+  7. 调 _scaled_dot_product_attention() 做三选一分发
+  8. 合并各头输出 → (B, T, C) → attn_out 线性投影 → 返回 (att, present)
 ```
 
-两个关键细节值得提前点出：
+第 7 步的三选一是本模块的灵魂，条件如下（按优先级）：
 
-- **分支 2 要求 `attn_mask is None`**。FlashAttention 不接受任意掩码张量，所以一旦批次里有 padding（padding 会物化成偏置张量，见 u3-l1/u3-l3），即使装了 flash-attn 也会退回 SDPA 分支。
-- **分支 1 排在分支 2 之前**。文档掩码是「功能需求」，优先于「性能优化」。
+| 优先级 | 条件 | 走的分支 |
+| --- | --- | --- |
+| 1 | `max_doc_len` 与 `cu_doc_lens` 都非 None | `flash_attn_varlen_func`（文档掩码，要求 `attn_mask is None` 且装有 flash-attn） |
+| 2 | `flash_attn_func` 非 None **且** `attn_mask is None` | `flash_attn_func`（FlashAttention） |
+| 3 | 其余情况 | `F.scaled_dot_product_attention`（SDPA；GQA 需先展开 kv 头） |
+
+注意一个关键开关语义：`is_causal` 由调用方传入，其值是 `attention_bias is None`（见 4.1.3 第 5 个代码点）。也就是说：**没有 bias 时交给算子内置因果掩码；有 bias 时，因果与屏蔽信息全部由 bias 张量自己承载**——这正是上一讲 causal/ALiBi bias 的消费现场。
 
 #### 4.1.3 源码精读
 
-**先看三条分支的实现**——[olmo/model.py:L533-L586](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L533-L586)。基类 `OLMoBlock` 的 `_scaled_dot_product_attention` 完整定义如下（节选关键部分）：
+**代码点 1：flash-attn 的导入是「尽力而为」的。** block 构造时，只有 `flash_attention=True` 才尝试导入 flash-attn；导入失败（没装包）会被 `except ModuleNotFoundError: pass` 静默吞掉，两个函数句柄保持 `None`：
 
-分支 1（文档掩码，L548-563）：要求两个断言成立，然后把四维张量沿 `(B, 头数, T, hd)` → `transpose(1, 2)` → `(B, T, 头数, hd)` → `view(B*T, -1, hd)` 摊平成 flash_attn_varlen 需要的二维 token 流，返回结果再逆变换回 `(B, 头数, T, hd)`：
+[olmo/model.py:L469-L481](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L469-L481)
 
-[olmo/model.py:L548-L563](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L548-L563) —— 文档掩码分支：断言 flash-attn 可用且没有 attn_mask，把 q/k/v 摊平后交给 `flash_attn_varlen_func`，`cu_doc_lens` 同时作为 query 段与 key 段的边界（文档只对自己做注意力）。
+这段代码的含义：`flash_attention=True` 只是「意向」，实际是否走 flash 分支取决于包是否可用。这决定了本讲实践的观察方式——想知道模型走哪条分支，直接打印 `block.flash_attn_func` 即可。
 
-分支 2（普通 FlashAttention，L564-568）：
+**代码点 2：头重排。** q/k/v 被 view 成「批-头-序列-头维」。注意 q 用 `n_heads`、k/v 用 `effective_n_kv_heads`——GQA 就在这里分岔（详见 4.2）：
 
-[olmo/model.py:L564-L568](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L564-L568) —— 条件是 `self.flash_attn_func is not None and attn_mask is None`：先 `transpose(1, 2)` 变成 `(B, T, 头数, hd)`（flash-attn 的输入约定），返回后再转回来。注意这个分支**没有任何头数复制代码**——flash-attn 原生支持 GQA（q 的头数可以多于 k/v）。
+[olmo/model.py:L607-L613](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L607-L613)
 
-分支 3（SDPA 兜底，L569-586）：
+`view(B, T, 头数, C // n_heads)` 把特征维拆成「头数 × 头维」，`transpose(1, 2)` 把头维提到批维之后。k/v 的总元素数与投影输出宽度一致，因此即使 kv 宽度只有 q 的一半，view 也能成功。
 
-[olmo/model.py:L569-L586](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L569-L586) —— 注释写明动机："torch's sdpa doesn't support GQA"。当 `num_q_heads != num_kv_heads` 时，先断言 `num_q_heads % num_kv_heads == 0`，再用 `repeat_interleave` 把每个 KV 头沿头维度复制 \( g \) 份；随后调用 PyTorch 内置的 `F.scaled_dot_product_attention`。GQA 的复制逻辑在 4.2 单独精读。
+**代码点 3：layer_past 拼接与 present 返回。** 推理时上一层缓存沿**序列维**（`dim=-2`）拼接到当前 k/v 前面；随后 `present = (k, v)` 就是本层待缓存的新 KV：
 
-**flash-attn 函数从哪来**——[olmo/model.py:L469-L481](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L469-L481)：`OLMoBlock.__init__` 里，仅当 `config.flash_attention=True` 时尝试 `from flash_attn import flash_attn_func, flash_attn_varlen_func`，并捕获 `ModuleNotFoundError`。也就是说：**配置开了 flash 但机器上没装包，会静默退回 SDPA 分支**，不会报错。排查性能问题时记得检查 `block.flash_attn_func is None`。
+[olmo/model.py:L615-L620](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L615-L620)
 
-**模型级约束**——[olmo/model.py:L1077-L1078](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L1077-L1078)：`OLMo.__init__` 禁止 `alibi=True` 且 `flash_attention=True` 的组合（"ALiBi is currently not supported with FlashAttention"）。原因同分支 2 的条件：ALiBi 是一个逐头的偏置张量，flash-attn 吃不下任意掩码。另有 [olmo/model.py:L1102-L1103](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L1102-L1103)：`torch.backends.cuda.enable_flash_sdp(True)` / `enable_mem_efficient_sdp(False)`——前者让 PyTorch SDPA 在 CUDA 上优先选用 flash 内核，后者显式关掉 memory-efficient 内核（注释：实测非常慢）。
+**代码点 4：RoPE 施加在拼接之后、bias 处理之前**，且作用于整段序列：
 
-**再看装配线**——[olmo/model.py:L588-L654](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L588-L654)。逐段对照：
+[olmo/model.py:L623-L625](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L623-L625)
 
-[olmo/model.py:L602-L613](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L602-L613) —— 可选 QK-norm 之后，把 `(B, T, C)` 形状的 q/k/v `view` 成 `(B, T, 头数, 头维度)` 再 `transpose(1, 2)` 得到 `(B, 头数, T, 头维度)`。注意 q 用 `self.config.n_heads` 切、k/v 用 `self.config.effective_n_kv_heads` 切——GQA 模型里 k/v 的第三维比 q 窄。
+这个位置对文档掩码有一个重要推论，见 4.3.1。
 
-[olmo/model.py:L615-L621](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L615-L621) —— `layer_past` 拼接：把上一轮缓存的 K/V 与当前 K/V 沿序列维 `cat`，然后视 `use_cache` 决定是否把拼接结果作为 `present` 返回。`query_len`/`key_len` 分别取自拼接后的 q 和 k——增量解码时 `key_len > query_len`。
+**代码点 5：bias 的切片与 dtype 治理。** attention_bias 先按 `key_len - query_len : key_len` 切片（增量解码时只取对齐窗口），再交给 `_cast_attn_bias` 做 AMP dtype 对齐——若目标精度更低，`finfo.min` 加 `finfo.min` 会溢出成 `-inf`，SDPA 遇 `-inf` 会算出 NaN，所以转换后必须 `ensure_finite_` 兜底：
 
-[olmo/model.py:L623-L625](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L623-L625) —— RoPE 施加在 Cache 拼接**之后**。对照 [olmo/model.py:L318-L323](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L318-L323)：`RotaryEmbedding.forward` 只对 q 取 `pos_sin[:, :, key_len - query_len : key_len, :]` 的窗口（q 只对应最后 `query_len` 个位置），而 k 用全长位置重新旋转。所以 OLMo 的 KV Cache 存的是**未旋转**的 K，每轮对整段重算 RoPE——与 HuggingFace「先旋转再缓存」的惯例不同，结果等价但每步多做一点重复计算。
+[olmo/model.py:L627-L635](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L627-L635)
 
-[olmo/model.py:L627-L635](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L627-L635) —— 偏置整理。注释解释了 dtype 转换的动机：AMP 混合精度下，float32 偏置里的 `finfo.min`（约 -3.4e38）一旦降精度到 bf16/fp16 就会溢出成 `-inf`，SDPA 对 `-inf` 的处理会产生 NaN。`_cast_attn_bias`（[olmo/model.py:L516-L531](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L516-L531)）转换 dtype 后立刻用 `ensure_finite_`（[olmo/torch_util.py:L81-L89](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/torch_util.py#L81-L89)）把 `-inf` 拉回目标 dtype 的 `finfo.min`。数值稳定性的完整讨论在 u8-l3。
+[olmo/model.py:L516-L531](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L516-L531)
 
-[olmo/model.py:L639-L654](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L639-L654) —— 调用 `_scaled_dot_product_attention`，`dropout_p` 在非训练模式下强制 0；随后 `transpose(1, 2).contiguous().view(B, T, C)` 重组多头输出，经 `attn_out` 线性投影返回。`attention()` 返回 `(attn_out(att), present)` 二元组。
+[olmo/torch_util.py:L81-L89](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/torch_util.py#L81-L89)
 
-**对照：`OLMoLlamaBlock` 的另一种注意力实现**——[olmo/model.py:L888-L919](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L888-L919)。Llama 风格 block 重写了 `_scaled_dot_product_attention`：**手写** `matmul(q, k^T) / sqrt(d)` + 加偏置 + `softmax` + dropout + `matmul(..., v)` 的完整流程（L904-919），不使用 flash-attn 也不使用 PyTorch SDPA。is_causal 时从 `BufferCache` 取因果偏置（[olmo/model.py:L910](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L910)，因果偏置的构造见 u3-l3）。另外两点值得注意：
+**代码点 6：分发调用本身。** `is_causal=attention_bias is None` 是理解全部分支的钥匙；dropout 只在训练态生效：
 
-- [olmo/model.py:L899-L902](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L899-L902)：文档掩码直接 `raise NotImplementedError`——Llama block 不支持该功能（官方 OLMo-2 的 doc masking 用在 sequential block 上）。
-- 这个手写实现依赖广播处理 GQA：q 是 `(B, n_heads, T, hd)`，k 是 `(B, n_kv_heads, hd, T)`，`matmul` 自动把 KV 头广播到每组 Q 头。
+[olmo/model.py:L637-L648](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L637-L648)
 
-两种 block 的整体差异在下一讲（u3-l5）展开，本讲只需记住：**`attention()` 装配线是共享的，`_scaled_dot_product_attention` 是每个 block 子类可以重写的「计算策略」**。
+**代码点 7：三条分支的完整实现。** 请对照 4.1.2 的表格逐行读：
 
-#### 4.1.4 代码实践
+[olmo/model.py:L533-L586](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L533-L586)
 
-**实践目标**：亲手确认三路分支的选择逻辑——在没有 flash-attn 的 CPU 环境下验证「走的是 SDPA 分支」，并验证 padding 掩码通过 `attention_bias` → SDPA 的传导路径。
+其中 flash 分支把 `(B, 头数, T, 头维)` transpose 成 `(B, T, 头数, 头维)` 喂给 flash-attn（它要求头维在前），算完再转回来：
 
-**操作步骤**（保存为 `attn_branch_probe.py`，示例代码）：
+[olmo/model.py:L564-L568](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L564-L568)
+
+SDPA 分支（else，即既没有文档掩码参数、也没有可用的 flash-attn、或者 flash 可用但传入了 bias）：
+
+[olmo/model.py:L569-L586](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L569-L586)
+
+**代码点 8：合并头并投影输出。** 各头输出 `(B, 头数, T, 头维)` transpose 回 `(B, T, 头数, 头维)` 再 view 回 `(B, T, C)`，最后过 `attn_out` 线性层：
+
+[olmo/model.py:L650-L654](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L650-L654)
+
+**代码点 9：block forward 是怎么调用它的。** 以 `OLMoSequentialBlock` 为例：一个融合的 `att_proj` 同时投影出 q/k/v，`split` 按 `fused_dims` 切开，可选 `clip_qkv` 截断，然后带着 `layer_past`/`use_cache`/文档掩码参数调用 `attention()`（激活检查点的包装先略过，u3-l6 展开）：
+
+[olmo/model.py:L754-L759](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L754-L759)
+
+[olmo/model.py:L762-L784](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L762-L784)
+
+**代码点 10：`OLMoLlamaBlock` 的旁路。** llama 型 block 继承 `attention()` 却**重写**了 `_scaled_dot_product_attention`：文档掩码直接抛 `NotImplementedError`，其余情况走朴素的 matmul + softmax 实现（不走 flash、也不走 SDPA）：
+
+[olmo/model.py:L888-L919](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L888-L919)
+
+[olmo/model.py:L899-L902](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L899-L902)
+
+这说明**文档掩码只支持 sequential block + flash-attn 的组合**。另外一个小细节：基类的文档掩码分支条件是「两者都非 None」（`and`），llama 重写版是「任一非 None 就报错」（`or`），更严格。
+
+#### 4.1.4 代码实践：确认你的模型走哪条分支
+
+**实践目标**：构建一个 CPU 小模型，学会用代码观察「分支三选一」的实际结果，为后续两个模块的实践打底。
+
+**操作步骤**（以下为示例代码，可存为 `/tmp/branch_probe.py` 从项目根目录运行；本机已 `pip install -e .` 的情况下直接 `python /tmp/branch_probe.py`）：
 
 ```python
 import torch
@@ -159,417 +159,346 @@ from olmo.model import OLMo
 
 torch.manual_seed(0)
 cfg = ModelConfig(
-    d_model=64, n_heads=4, n_layers=2, vocab_size=512,
-    embedding_size=None,          # 让 logits 末维就是 vocab_size，便于观察
-    max_sequence_length=64, rope=True, flash_attention=False,
-    attention_dropout=0.0, residual_dropout=0.0, embedding_dropout=0.0,
-    init_device="cpu",
+    d_model=128, n_heads=8, n_layers=2,
+    vocab_size=512, embedding_size=512,
+    rope=True, flash_attention=False, init_device="cpu",
 )
 model = OLMo(cfg).eval()
 
-# ① 确认分支：flash_attn_func 是否为 None？
-block0 = model.transformer.blocks[0]
-print("flash_attn_func:", block0.flash_attn_func)  # 预期 None → 走 SDPA 分支
+block = model.transformer.blocks[0]
+print(type(block).__name__)               # OLMoSequentialBlock
+print(block.flash_attn_func)              # None → flash 分支不可能命中
+print(block.flash_attn_varlen_func)       # None → 文档掩码分支不可能命中
 
-ids = torch.randint(0, 512, (1, 6))
-
-# ② 无掩码 forward：attention_bias 为 None → is_causal=True
-out_nomask = model(input_ids=ids).logits
-
-# ③ 全 1 掩码 forward：会构造 attention_bias → is_causal=False、attn_mask 传给 SDPA
-out_ones = model(input_ids=ids, attention_mask=torch.ones_like(ids)).logits
-
-print("无掩码 vs 全1掩码 一致:", torch.allclose(out_nomask, out_ones, atol=1e-5))
-
-# ④ padding 掩码：末尾 2 个位置是填充
-padded_ids = torch.cat([ids, torch.zeros(1, 2, dtype=torch.long)], dim=1)
-mask = torch.tensor([[1, 1, 1, 1, 1, 1, 0, 0]])
-out_padded = model(input_ids=padded_ids, attention_mask=mask).logits
-print("前6个位置 logits 一致:", torch.allclose(out_nomask, out_padded[:, :6], atol=1e-5))
+input_ids = torch.randint(0, cfg.vocab_size, (2, 16))
+out = model(input_ids, use_cache=True)
+print(out.logits.shape)                   # 期望 (2, 16, 512)
+k0, v0 = out.attn_key_values[0]
+print(k0.shape)                           # 期望 (2, 8, 16, 16) = (B, n_heads, T, head_dim)
 ```
 
 **需要观察的现象**：
 
-1. ① 打印 `None`——证明当前环境没有 flash-attn（或配置未开），分支 3（SDPA）生效。
-2. ②③ 两种调用方式输出一致——全 1 的 `attention_mask` 经过 `(1.0 - mask) * finfo.min` 后全为 0，加到因果偏置上不改变任何权重，与 `is_causal=True` 的内置路径殊途同归。
-3. ④ 末尾 padding 不影响前 6 个真实 token 的 logits——padding 位置在偏置中被压成 `finfo.min`，对因果掩码本来就只看前缀的真实 token 而言毫无影响。
+- `block.flash_attn_func` 打印 `None`，因此此模型必然走 SDPA 分支——分支选择在**构造期**就被导入结果决定了大半，在**调用期**再由 `attn_mask` 是否为 None 决定剩余部分。
+- `out.attn_key_values[0]` 是第一层的 `(k, v)` 元组，形状 `(B, 头数, T, head_dim)`——这就是 `present` 的庐山真面目。
 
-**预期结果**：三条断言全部为 `True`。② 的原因：`attention()` 里 `is_causal=attention_bias is None`（[olmo/model.py:L645](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L645)），两条路径最终约束的是同一组 softmax 权重。④ 的原因：真实 token 位于序列前缀，因果性已经保证它们看不到 padding。
-
-**注意**：上述脚本在 CPU + float32 下应得到严格成立的等式；若在你的环境因 PyTorch 版本差异出现细微数值偏差，把 `torch.allclose` 换成 `torch.testing.assert_close` 的默认容差即可。GPU + AMP 场景的行为待本地验证。
+**预期结果**：两个打印形状分别为 `(2, 16, 512)`（logits 末维是 `embedding_size`，回顾 u3-l1）与 `(2, 8, 16, 16)`。若你的环境装了 flash-attn 且把 `flash_attention` 设为 True，`flash_attn_func` 将不再是 `None`；可以在 GPU 机器上对比。此实践只依赖 CPU 与已安装的 olmo 包，若尚未安装请先执行 `pip install -e .[all]`（见 u1-l1），其余结果待本地验证。
 
 #### 4.1.5 小练习与答案
 
-**练习 1**：为什么分支 2 的条件里要加 `attn_mask is None`？如果去掉这个条件会发生什么？
+1. **问**：把配置里 `flash_attention` 设为 `True`，但运行环境没装 `flash-attn` 包，前向会崩吗？
+   **答**：不会。构造时的 `try/except ModuleNotFoundError: pass` 会静默放行，`flash_attn_func` 保持 `None`，于是 `elif self.flash_attn_func is not None` 不成立，自动回落 SDPA 分支。代价是没有任何告警——所以要像实践里那样主动打印确认。
+2. **问**：`is_causal` 什么时候为 True？为什么这样设计？
+   **答**：`attention()` 在调用分发函数时传 `is_causal=attention_bias is None`（[olmo/model.py:L645](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L645)）。bias 为 None 时没有任何张量承载掩码信息，只能靠 SDPA/flash 的内置 causal 标志；bias 非 None 时掩码（含因果结构）全部由 bias 张量表达，内置标志必须关闭以免双重掩码。
+3. **问**：为什么 flash 分支要求 `attn_mask is None` 才能命中？
+   **答**：`flash_attn_func` 的接口只接受 `causal` 布尔标志，不接受任意的加性 bias 矩阵；OLMo 的 attention_bias 恰是加性矩阵，所以有 bias 时必须回落 SDPA（条件写在 [olmo/model.py:L564](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L564)）。
 
-**答案**：FlashAttention 的 CUDA kernel 不接受任意形状的注意力掩码张量作为输入（只支持 causal 布尔开关等固定选项）。如果去掉这个条件，带 padding 的批次会把 `(B, 1, T, T)` 的偏置张量传给 `flash_attn_func`，要么接口不匹配直接报错，要么语义错误地忽略 padding。所以只要批次物化了 `attention_bias`（有 padding、有 KV Cache、或用 ALiBi），就必须退回 SDPA 分支。
-
-**练习 2**：`attention()` 中 `dropout_p=0.0 if not self.training else self.config.attention_dropout` 这行（L644）为什么需要区分训练/推理模式？
-
-**答案**：注意力 dropout 施加在 softmax 之后的注意力权重上，推理（`model.eval()`）时必须关闭以保证输出确定；训练时按配置概率随机丢弃注意力连接以正则化。PyTorch 的 `nn.Dropout` 内部也是按 `module.training` 开关的，这里是显式把参数传给不吃模块状态的底层函数（SDPA / flash-attn），所以必须自己判断。
-
-**练习 3**：`OLMoLlamaBlock._scaled_dot_product_attention` 为什么要手写 matmul + softmax，而不复用基类的 SDPA 分支？
-
-**答案**：为了逐比特复刻 Llama 的参考实现（行为对齐优先于性能），包括用 `BufferCache` 缓存的因果偏置、显式的 softmax/dropout 顺序。代价是没有 flash-attn 加速、且文档掩码未实现（`NotImplementedError`）。这是「正确性复刻」与「性能优化」之间的典型取舍。
-
----
-
-### 4.2 GQA：`n_kv_heads` 与 KV 头复制
+### 4.2 GQA：用更少的 KV 头省显存
 
 #### 4.2.1 概念说明
 
-GQA（分组查询注意力）解决的问题是：MHA 里每个注意力头都有独立的 K/V 投影与 KV Cache，当模型很大、序列很长时，KV Cache 的显存会成为推理瓶颈；MQA（共享单头）太激进会伤质量。GQA 让每 \( g \) 个 Q 头共享一个 KV 头，是两者之间的甜点。
+GQA（grouped query attention）回答一个纯工程问题：**推理时 KV Cache 太大怎么办**。设层数 \(L\)、批大小 \(B\)、序列长 \(T\)、kv 头数 \(n_{kv}\)、头维 \(d_h\)、每元素字节数 \(s\)，则 KV Cache 显存约为
 
-OLMo 用一个配置字段表达三种模式（[olmo/config.py:L252-L258](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/config.py#L252-L258)，字段注释原文）：
+\[ 2 \cdot L \cdot B \cdot T \cdot n_{kv} \cdot d_h \cdot s \ \text{字节} \]
 
-- `n_kv_heads = None` 或 `n_heads` → 普通 MHA；
-- `n_kv_heads = 1` → MQA（多查询注意力）；
-- 中间值 → Llama2 风格的 GQA。
+（因子 2 是 K 和 V 两份。）其中唯一可以动的杠杆就是 \(n_{kv}\)：把 8 个 kv 头减到 2 个，缓存立减为 1/4。训练侧同样受益——att_proj 的 k/v 输出宽度与优化器状态都随 \(n_{kv}\) 线性缩小。代价是表达力下降，GQA 是 MHA（\(n_{kv}=n\)，质量最好）与 MQA（\(n_{kv}=1\)，最省）之间的折中：相邻的 \(g = n_{\text{heads}}/n_{kv}\) 个 q 头共享同一组 kv 头。
 
-GQA 在 OLMo 里的实现分布在四处：配置解析（`effective_n_kv_heads`）、投影层变窄（`fused_dims`）、注意力重排（4.1 已见）、以及 SDPA 分支的头复制（`repeat_interleave`）。数学上，把第 \( j \) 个 KV 头复制给第 \( \lfloor j/g \rfloor \) 组的 \( g \) 个 Q 头，与「这 \( g \) 个 Q 头直接共享该 KV 头」完全等价——所以「复制」只是让不支持 GQA 的内核（PyTorch SDPA）也能正确计算的手段，不改变模型语义。
+OLMo 用一个配置字段表达整个谱系：`n_kv_heads=None` 或 `n_kv_heads=n_heads` 即普通 MHA；`n_kv_heads=1` 即 MQA；中间值即 GQA。
 
 #### 4.2.2 核心流程
 
-GQA 从配置到计算的完整链路：
+GQA 在代码里贯穿三处，串成一条线：
 
-1. **配置解析**：`ModelConfig.effective_n_kv_heads` 属性把 `n_kv_heads` 与已弃用的 `multi_query_attention` 归一成一个确定值；两者冲突时报错。
-2. **投影变窄**：`OLMoSequentialBlock.__init__` 计算 `fused_dims = (d_model, n_kv_heads × head_dim, n_kv_heads × head_dim)`，`att_proj` 的输出宽度变成 \( d_{model} + 2 \cdot n_{kv} \cdot d_h \) 而不是 \( 3 d_{model} \)。
-3. **切分**：`forward` 里 `qkv.split(self.fused_dims, dim=-1)` 一次切成三个张量（融合投影省两次 kernel 启动）。
-4. **重排**：`attention()` 里 q 按 `n_heads`、k/v 按 `effective_n_kv_heads` 分别 `view` + `transpose`（4.1 精读过）。
-5. **计算分支差异**：flash-attn 分支直接支持头数不一致；SDPA 分支先 `repeat_interleave` 复制 KV 头再算。
-
-参数量影响（以 \( d_{model} \)、头数 \( n_h \)、KV 头数 \( n_{kv} \) 计）：每个 block 的 QKV 投影从 \( 3 d_{model}^2 \) 降到
-
-\[
-d_{model}^2 + 2 \cdot n_{kv} \cdot d_h \cdot d_{model}
-= d_{model}^2 \left(1 + \frac{2 n_{kv}}{n_h}\right)
-\]
-
-当 \( n_{kv} = n_h/4 \) 时约为 \( 1.5 d_{model}^2 \)，即投影参数减半；KV Cache 显存同样按 \( n_{kv}/n_h \) 比例缩减。
+```text
+1. 配置层：ModelConfig.n_kv_heads
+        ↓（effective_n_kv_heads 属性推断出有效 kv 头数）
+2. 投影层：OLMoSequentialBlock.att_proj 的 k/v 输出宽度 = effective_n_kv_heads × head_dim
+        ↓（forward 里 split 出「窄」的 k、v）
+3. 计算层：attention() 把 k/v view 成 (B, n_kv_heads, T, head_dim)
+        ↓
+   分两条路：
+   a. SDPA 分支：repeat_interleave 把 kv 头「复制」到与 q 头数一致，再算
+   b. flash 分支：不复制，直接把不同头数的 q/k/v 交给 flash-attn（原生支持 GQA）
+```
 
 #### 4.2.3 源码精读
 
-**配置侧**——[olmo/config.py:L477-L496](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/config.py#L477-L496)：`effective_n_kv_heads` 属性的归一化逻辑：`n_kv_heads is None` 时，若弃用字段 `multi_query_attention=True` 则取 1，否则取 `n_heads`；`n_kv_heads` 非 None 时，若 `multi_query_attention` 也显式设置了且期望值不一致，抛出 `OLMoConfigurationError`（"You can't set `multi_query_attention` and `n_kv_heads` at the same time."）。模型代码一律只读 `effective_n_kv_heads`，不直接碰两个原始字段。
+**代码点 1：配置字段与弃用开关。** `n_kv_heads` 是新式写法，`multi_query_attention` 是旧式布尔开关：
 
-**投影侧**——[olmo/model.py:L689-L697](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L689-L697)：`OLMoSequentialBlock` 计算三元组 `fused_dims = (d_model, effective_n_kv_heads * head_dim, effective_n_kv_heads * head_dim)` 并构造单一融合投影 `att_proj = nn.Linear(d_model, sum(fused_dims))`。GQA 模型下这个 Linear 的输出宽度显著小于 \( 3 d_{model} \)。
+[olmo/config.py:L252-L258](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/config.py#L252-L258)
 
-**切分侧**——[olmo/model.py:L754-L759](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L754-L759)：`forward` 中 `qkv = self.att_proj(h)` 后用 `qkv.split(self.fused_dims, dim=-1)` 得到 q/k/v。注释里明确写了三种模式的形状：MHA 时 q/k/v 都是 `(B, T, d_model)`；MQA 时 k/v 是 `(B, T, d_model // n_heads)`；GQA 时 k/v 是 `(B, T, d_model // n_kv_heads)`——注意这里指的是**每 token 的特征宽度**，而非头数。
+[olmo/config.py:L334-L337](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/config.py#L334-L337)
 
-**计算侧（复制发生地）**——[olmo/model.py:L569-L577](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L569-L577)：SDPA 分支开头先断言 `num_q_heads % num_kv_heads == 0`，然后：
+**代码点 2：`effective_n_kv_heads` 属性做统一仲裁。** 新旧两个开关同时设置且矛盾时在这里抛 `OLMoConfigurationError`：
 
-```python
-k = k.repeat_interleave(num_q_heads // num_kv_heads, dim=1, output_size=num_q_heads)
-v = v.repeat_interleave(num_q_heads // num_kv_heads, dim=1, output_size=num_q_heads)
-```
+[olmo/config.py:L477-L496](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/config.py#L477-L496)
 
-（见 [olmo/model.py:L576-L577](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L576-L577)，k 与 v 都复制到 `num_q_heads` 个头。）`repeat_interleave(g, dim=1)` 沿头维度把每个 KV 头连续复制 \( g \) 份：`[k0, k1]` → `[k0, k0, k0, k1, k1, k1]`（g=3 的例子）。**连续复制**是语义正确的做法——第 \( i \) 个 Q 头必须配第 \( \lfloor i/g \rfloor \) 个 KV 头，`repeat_interleave` 恰好给出这个配对（若是 `repeat`（平铺）就变成 `k0,k1,k0,k1...`，头配对就乱了）。
+读法：`n_kv_heads=None` 时，旧开关 `multi_query_attention=True` 得 1，否则得 `n_heads`；`n_kv_heads` 非 None 时以它为准，但若旧开关也被显式设置且与之矛盾则报错。
 
-**不复制的一侧**——对照 [olmo/model.py:L564-L568](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L564-L568) 的 flash 分支与 [olmo/model.py:L548-L563](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L548-L563) 的 varlen 分支：都没有任何头复制代码，因为 `flash_attn_func` / `flash_attn_varlen_func` 原生接受 `nheads != n_kv_heads` 的输入。
+**代码点 3：投影层直接产出「窄」k/v。** sequential block 的 `att_proj` 是一个融合线性层，输出按 `fused_dims` 三段切开——q 段宽 `d_model`，k、v 段各宽 `effective_n_kv_heads × head_dim`：
 
-**RoPE 与 GQA 的兼容性**——[olmo/model.py:L298-L305](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L298-L305)：`rotate_half` 只在**头内部**（`hs` 维度）做配对旋转，完全不碰头维度，所以 RoPE 天然兼容任意 KV 头数——这呼应 u3-l3 讲过的「RoPE 作用于头维度故 GQA 下通用」。
+[olmo/model.py:L689-L697](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L689-L697)
 
-**官方测试**——[tests/model_test.py:L237-L244](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/tests/model_test.py#L237-L244)：`test_flash_attn` 用参数化把 `attention_mode` 映射成三档头数——`"mha"` → `n_kv_heads = n_heads`、`"mqa"` → `n_kv_heads = 1`、`"gqa"` → `n_kv_heads = n_heads // 2`，并在 [tests/model_test.py:L264-L279](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/tests/model_test.py#L264-L279) 断言「开/关 flash-attn 的两个模型 logits 一致」。这正说明：三条分支只是性能取舍，**数学上必须等价**。
+以 `d_model=128, n_heads=8, n_kv_heads=2` 为例：head_dim=16，`fused_dims=(128, 32, 32)`，`att_proj` 输出总宽 192——对比 MHA 的 384，参数量省了一半。
 
-#### 4.2.4 代码实践
+**代码点 4：k/v 按自己的头数重排。** 回看 4.1.3 代码点 2：q 用 `config.n_heads`，k/v 用 `config.effective_n_kv_heads`，从此张量层面就是 `(B, 2, T, 16)` 对 `(B, 8, T, 16)` 的不对等局面：
 
-**实践目标**：构建一个 GQA 小模型（`flash_attention=False`，走 SDPA 分支），观察投影变窄、头复制与输出形状。
+[olmo/model.py:L607-L613](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L607-L613)
 
-**操作步骤**（示例代码）：
+注意 `attention()` 里对 layer_past 的拼接、对 KV Cache 的返回都发生在头数不对等的 k/v 上，所以**缓存的形状天生就是 `(B, n_kv_heads, T, head_dim)`**——GQA 的显存收益自动传导到缓存。
 
-```python
-import torch
-from olmo.config import ModelConfig
-from olmo.model import OLMo
+**代码点 5：SDPA 分支的 kv 头展开。** PyTorch 的 SDPA 不接受头数不一致的 q/k/v（代码注释明说），于是用 `repeat_interleave` 沿头维把每个 kv 头复制 \(g\) 份，凑成与 q 相同的头数：
 
-def make(n_kv_heads):
-    torch.manual_seed(0)
-    cfg = ModelConfig(
-        d_model=64, n_heads=4, n_kv_heads=n_kv_heads, n_layers=2,
-        vocab_size=512, embedding_size=None, max_sequence_length=64,
-        rope=True, flash_attention=False,      # 强制走 SDPA 分支
-        attention_dropout=0.0, residual_dropout=0.0, embedding_dropout=0.0,
-        init_device="cpu",
-    )
-    return OLMo(cfg).eval()
+[olmo/model.py:L569-L577](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L569-L577)
 
-gqa = make(n_kv_heads=2)      # GQA：每 2 个 Q 头共享 1 个 KV 头
-mha = make(n_kv_heads=None)   # MHA 基线
+`repeat_interleave` 的语义是**连续分组**：`(k0, k0, k0, k0, k1, k1, k1, k1)`，即 q 头 0-3 共享 kv 头 0、q 头 4-7 共享 kv 头 1。展开发生在**前向计算时**，所以省下的是投影参数与 KV Cache，不省这一步的计算量。
 
-blk = gqa.transformer.blocks[0]
-print("fused_dims:", blk.fused_dims)            # 预期 (64, 32, 32)
-print("att_proj:", blk.att_proj.weight.shape)    # 预期 torch.Size([128, 64])
-print("MHA att_proj:", mha.transformer.blocks[0].att_proj.weight.shape)  # (192, 64)
-print("GQA 参数量:", gqa.num_params(), " MHA 参数量:", mha.num_params())
+**代码点 6：flash 分支不需要展开。** `flash_attn_func` 原生支持 q 头多于 kv 头的输入，`n_heads=8, n_kv_heads=2` 的 q/k/v 直接传即可（[olmo/model.py:L564-L568](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L564-L568) 同 4.1.3 代码点 7）。官方测试对 MHA/MQA/GQA 三种模式逐一验证了 flash 与非 flash 前向的等价性，可作为权威参考：
 
-ids = torch.randint(0, 512, (2, 10))
-out = gqa(input_ids=ids)
-print("logits:", out.logits.shape)               # 预期 (2, 10, 512)
+[tests/model_test.py:L202-L246](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/tests/model_test.py#L202-L246)
 
-# 微观验证：repeat_interleave 与「共享」等价
-q = torch.randn(1, 4, 3, 8)   # (B, 4 个 Q 头, T=3, hd=8)
-k = torch.randn(1, 2, 3, 8)   # (B, 2 个 KV 头, T, hd)
-v = torch.randn(1, 2, 3, 8)
-r1 = blk._scaled_dot_product_attention(q, k, v, is_causal=True)
-r2 = torch.nn.functional.scaled_dot_product_attention(
-    q, k.repeat_interleave(2, dim=1), v.repeat_interleave(2, dim=1), is_causal=True
-)
-print("两种算法一致:", torch.allclose(r1, r2))
-```
+[tests/model_test.py:L237-L243](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/tests/model_test.py#L237-L243)
 
-**需要观察的现象**：
+#### 4.2.4 代码实践：构建并验证一个 GQA 小模型
 
-1. `fused_dims = (64, 32, 32)`：q 占 64 维（4 头 × 16），k/v 各只占 32 维（2 头 × 16）。
-2. `att_proj.weight` 形状 `(128, 64)`，而 MHA 是 `(192, 64)`——K/V 投影合计从 128 维缩到 64 维。
-3. GQA 模型总参数量小于 MHA（差异全部来自每个 block 的 `att_proj`；`attn_out`、MLP、嵌入不受影响）。
-4. `logits` 形状 `(2, 10, 512)`——GQA 不改变输入输出接口。
-5. 微观验证输出 `True`——block 内部（自动复制）与手工显式复制再调 SDPA 完全一致。
+**实践目标**：构建 `n_kv_heads < n_heads` 的 CPU 小模型（`flash_attention=False`，走 SDPA 分支），验证 forward 形状、KV Cache 头数、投影宽度与 `repeat_interleave` 的分组语义。
 
-**预期结果**：以上 5 条全部成立。第 5 条在 float32 CPU 上是精确等式（`atol=1e-6` 级别）。若把 `n_kv_heads` 改成 1（MQA），`fused_dims` 变 `(64, 16, 16)`，可再跑一遍确认。
-
-**注意**：若安装了 flash-attn 且把 `flash_attention=True`，同一模型会走分支 2；`test_flash_attn`（[tests/model_test.py:L206-L279](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/tests/model_test.py#L206-L279)）在 GPU 上验证两种路径 logits 一致，该测试需要 CUDA，待本地验证。
-
-#### 4.2.5 小练习与答案
-
-**练习 1**：把 `n_kv_heads=3`、`n_heads=4` 传给 `ModelConfig` 会发生什么？
-
-**答案**：配置能通过（`effective_n_kv_heads` 只做归一化不校验整除性），模型构建也能完成（`fused_dims` 是 `(64, 48, 48)`，形状合法）；但第一次 forward 走到 SDPA 分支时，[olmo/model.py:L574-L575](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L574-L575) 的断言 `num_q_heads % num_kv_heads == 0` 失败（4 % 3 != 0），抛 `AssertionError`。校验时机在计算时而非构建时——这是阅读源码时容易踩的坑。
-
-**练习 2**：为什么用 `repeat_interleave` 而不是 `repeat`（tile）？
-
-**答案**：GQA 的配对关系是「第 \( i \) 个 Q 头 → 第 \( \lfloor i/g \rfloor \) 个 KV 头」。`repeat_interleave(g, dim=1)` 生成 `[k0×g, k1×g, ...]`，与该配对一致；`repeat`（平铺）生成 `[k0, k1, ..., k0, k1, ...]`，会把前一半 Q 头错误地配到所有不同的 KV 头上。张量形状不变但语义完全错乱，且不会报任何错——属于最危险的静默 bug。
-
-**练习 3**：KV Cache 的显存收益：序列长 \( T \)、层数 \( L \)、头维 \( d_h \)、float16 存储，MHA 与 GQA（\( n_{kv} = n_h/4 \)）各占多少？
-
-**答案**：KV Cache 每层存 K、V 两个张量，共 \( 2 \cdot n_{kv} \cdot T \cdot d_h \cdot 2 \) 字节；乘以层数：
-
-\[ \text{MHA: } 4 n_h T d_h L \text{ 字节}, \qquad \text{GQA: } 4 n_{kv} T d_h L = n_h T d_h L \text{ 字节} \]
-
-GQA 降到 1/4。这就是推理服务普遍采用 GQA 的直接动机。
-
----
-
-### 4.3 文档掩码：`doc_lens` 驱动 `flash_attn_varlen`
-
-#### 4.3.1 概念说明
-
-回忆 u2-l2：MemMapDataset 把 token 流按 `chunk_size`（等于模型最大序列长度）切成训练实例，**实例边界与文档边界无关**——一个 2048 token 的实例里通常塞着好几篇文档。如果不做特殊处理，因果注意力下「后面的文档」会注意到「前面的文档」，造成跨文档信息泄漏，模型学到不真实的上下文依赖。
-
-**文档掩码（document masking / intra-document masking）** 的目标：每个 token 只对自己所属文档之内的位置做注意力（文档内部仍是因果的），文档之间彻底隔离。
-
-实现上有两条路：
-
-1. **物化掩码**：构造一个 \( T \times T \) 的 0/负无穷矩阵表达「同文档且因果才可见」，走 SDPA 分支。概念简单，但显存 \( O(T^2) \)，且与 padding 掩码合并时容易出数值问题。
-2. **变长内核**（OLMo 的选择）：把整个 batch 的 token 摊平成一维流，把「每个文档的长度」告诉 `flash_attn_varlen_func`，由 kernel 在文档边界处切分注意力——不物化任何 \( T \times T \) 矩阵，显存 \( O(T) \)。
-
-这条链路上的数据契约（呼应 u2-l5 的「批字典」）是：`doc_lens` 形状 `(batch_size, max_docs)`，每行是「该实例中各文档的 token 数」（0 用于补齐）；`max_doc_lens` 是一个列表，第 \( i \) 个元素为第 \( i \) 个实例的最大文档长度。
-
-#### 4.3.2 核心流程
-
-`doc_lens` 从数据到 kernel 的完整旅程：
-
-1. **生产**：`MemMapDataset.__getitem__` 用 EOS token 把 `input_ids` 切成文档，产出每实例的 `doc_lens`（[olmo/data/memmap_dataset.py:L219](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/data/memmap_dataset.py#L219)，实现在 [olmo/data/util.py:L122](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/data/util.py#L122)）。
-2. **整理成批**：`DataCollator` 把各实例的 `doc_lens` 右侧补 0 到统一的 `max_docs`，堆叠为 `(B, max_docs)`；同时收集每个实例的 `max_doc_lens`（[olmo/data/collator.py:L110-L115](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/data/collator.py#L110-L115)、[L133-L136](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/data/collator.py#L133-L136)）。
-3. **注入模型**：训练循环的 `model_forward` 用 `batch.get("doc_lens")` / `batch.get("max_doc_lens")` 传给 `OLMo.forward`（[olmo/train.py:L735-L741](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/train.py#L735-L741)）——键不存在时自然为 `None`，功能默认关闭。
-4. **格式转换**：`forward` 里 `max_doc_len = max(max_doc_lens)`，`cu_doc_lens = get_cumulative_document_lengths(doc_lens)`（[olmo/model.py:L1310-L1314](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L1310-L1314)）。
-5. **逐层下发**：`max_doc_len` 与 `cu_doc_lens` 作为参数穿过 block 循环（[olmo/model.py:L1384-L1411](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L1384-L1411)）与 `OLMoBlockGroup`（[olmo/model.py:L1019-L1056](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L1019-L1056)），到达每层的 `_scaled_dot_product_attention`。
-6. **kernel 执行**：分支 1 摊平 + 调 `flash_attn_varlen_func`（4.1 精读过），每个文档独立做因果注意力。
-
-`get_cumulative_document_lengths` 的转换举例。设 batch 有两个实例，`doc_lens = [[3, 2, 0], [4, 0, 0]]`（实例 1 含两篇文档长 3、2，补了一个 0；实例 2 含一篇长 4 的文档）：
-
-1. `masked_select(doc_lens != 0)` 按行优先取出非零长度：`[3, 2, 4]`——补齐用的 0 被剔除，真实文档依 batch 顺序排成一维；
-2. `cumsum` 得 `[3, 5, 9]`；
-3. 前面拼一个 0 得 `cu_doc_lens = [0, 3, 5, 9]`。
-
-含义：把 batch 的 9 个 token 看成一条一维流，第 0–2 个 token 是文档 A、第 3–4 个是文档 B、第 5–8 个是文档 C。`flash_attn_varlen_func` 拿到 `(total_tokens, nheads, headdim)` 的摊平张量与这组边界，就为每个文档独立计算因果注意力。`max_doc_len = max(max_doc_lens) = 3` 供 kernel 做块调度。
-
-#### 4.3.3 源码精读
-
-**转换函数**——[olmo/torch_util.py:L150-L160](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/torch_util.py#L150-L160)：
-
-```python
-def get_cumulative_document_lengths(doc_lens: torch.Tensor) -> torch.Tensor:
-    return torch.cat(
-        [
-            torch.tensor([0], dtype=torch.int32, device=doc_lens.device),
-            torch.cumsum(doc_lens.masked_select(doc_lens != 0), 0, dtype=torch.int32),
-        ]
-    )
-```
-
-两行核心：`masked_select` 剔除补零、`cumsum` 变累积边界，再在开头补 0——flash-attn varlen 接口的惯例是「段起始位置数组」。dtype 固定 `int32`（kernel 要求）。
-
-**forward 入口**——[olmo/model.py:L1263-L1314](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L1263-L1314)：`doc_lens`（形状 `(batch_size, max_docs)`）与 `max_doc_lens` 是 `forward` 的显式参数（docstring 在 [L1295-L1297](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L1295-L1297)）；两者**必须同时提供**才启用文档掩码（L1312 的条件是 `doc_lens is not None and max_doc_lens is not None`），只给一个会被静默忽略——排查问题时先检查是不是漏传了 `max_doc_lens`。
-
-**分支内的两个硬约束**——[olmo/model.py:L548-L550](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L548-L550)：
-
-- `assert self.flash_attn_varlen_func is not None, "flash-attn is required for document masking"`：没装 flash-attn（或 `flash_attention=False`，导入根本不会发生，见 [olmo/model.py:L469-L481](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L469-L481)）时传 `doc_lens` 直接断言失败。
-- `assert attn_mask is None`：文档掩码与显式注意力偏置互斥。结合 4.1 的分支顺序：**文档掩码批次不能带 padding 偏置**（padding 由 collator 的截断对齐避免——变长样本在打包成 chunk 时已是定长）。
-
-**摊平细节**——[olmo/model.py:L551-L563](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L551-L563)：进入分支时 q/k/v 的逻辑形状是 `(B, 头数, T, hd)`，而 `flash_attn_varlen_func` 要的是 `(总 token 数, 头数, hd)`。代码先 `transpose(1, 2)` 回到 `(B, T, 头数, hd)`，再 `view(B * T, -1, D)` 把前两维合并摊平。为什么这里的 `view` 能成功？`view` 只对内存布局兼容的张量合法，而 q/k/v 在 `attention()` 里正是从 `(B, T, C)` 经 `view(...).transpose(1, 2)` 得到的（4.1.3 精读过）——数据从未搬动，物理布局本来就是 `(B, T, 头数, hd)`；分支 1 的 `transpose(1, 2)` 让逻辑形状与物理布局重新对齐，`view` 自然可用。随后 `cu_doc_lens` 被同时用作 query 段与 key 段的边界（L556-L557 各传一次），`max_doc_len` 同样传两次（L558-L559），`causal=is_causal` 让每个文档内部保持因果。想亲眼确认这条布局链条的读者，可以单独实验 `x.view(B, T, nh, hs).transpose(1, 2).transpose(1, 2).view(B * T, nh, hs)` 是否成功、对比只做一次 `transpose(1, 2)` 时是否报 `RuntimeError`——这是理解 PyTorch `view` 连续性要求的最小实验。
-
-**Llama block 的拒绝**——[olmo/model.py:L899-L902](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L899-L902)：`OLMoLlamaBlock._scaled_dot_product_attention` 对文档掩码抛 `NotImplementedError`。想用文档掩码，block 类型必须是 sequential（`BlockType` 的机制在 u3-l5）。
-
-**消费端**——[olmo/train.py:L731-L741](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/train.py#L731-L741)：`model_forward` 里 `doc_lens=batch.get("doc_lens"), max_doc_lens=batch.get("max_doc_lens")`——批字典里没有这些键（例如数据源没有 `generate_doc_lens`）时传 `None`，整条链路自然关闭。这体现了 u2-l5 讲过的「批字典按需携带字段」的设计。
-
-**生产端**——[olmo/data/memmap_dataset.py:L219](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/data/memmap_dataset.py#L219)：`MemMapDataset.__getitem__` 在 `generate_doc_lens=True` 时调 `get_document_lengths(input_ids, self._eos_token_id)`（定义于 [olmo/data/util.py:L122](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/data/util.py#L122)），按 EOS 位置切分出每篇文档的长度——呼应 u2-l3 讲过的「预 tokenize 时每篇文档末尾补一个 EOS，构成 token 流中唯一的文档边界」。
-
-#### 4.3.4 代码实践
-
-**实践目标**：在没有 flash-attn 的 CPU 环境下，① 触发并理解分支 1 的断言；② 用手工构造的「块对角因果偏置」走 SDPA 分支，等价复现文档掩码的隔离语义；③ 有 GPU + flash-attn 时跑真正的 varlen 路径。
-
-**操作步骤**（示例代码）：
+**操作步骤**（示例代码，接 4.1.4 的环境）：
 
 ```python
 import torch
 from olmo.config import ModelConfig
 from olmo.model import OLMo
-from olmo.torch_util import get_cumulative_document_lengths
 
 torch.manual_seed(0)
 cfg = ModelConfig(
-    d_model=64, n_heads=4, n_layers=2, vocab_size=512,
-    embedding_size=None, max_sequence_length=64, rope=True,
-    flash_attention=False,                # CPU 环境 → varlen 分支必然断言失败
-    attention_dropout=0.0, residual_dropout=0.0, embedding_dropout=0.0,
-    init_device="cpu",
+    d_model=128, n_heads=8, n_kv_heads=2, n_layers=2,
+    vocab_size=512, embedding_size=512,
+    rope=True, flash_attention=False, init_device="cpu",
 )
+print(cfg.effective_n_kv_heads)          # 期望 2
+
 model = OLMo(cfg).eval()
-T = 8
-ids = torch.randint(0, 512, (1, T))
+att_proj = model.transformer.blocks[0].att_proj
+print(att_proj.in_features, att_proj.out_features)   # 期望 128 192（= 128 + 32 + 32）
 
-# ① 观察分支 1 的硬约束：没装 flash-attn 时传 doc_lens 会怎样？
-doc_lens = torch.tensor([[4, 4]])
-try:
-    model(input_ids=ids, doc_lens=doc_lens, max_doc_lens=[4, 4])
-except AssertionError as e:
-    print("断言触发:", e)   # 预期 "flash-attn is required for document masking"
+input_ids = torch.randint(0, cfg.vocab_size, (2, 16))
+out = model(input_ids, use_cache=True)
+print(out.logits.shape)                   # 期望 (2, 16, 512)
+k0, v0 = out.attn_key_values[0]
+print(k0.shape)                           # 期望 (2, 2, 16, 16)：kv 头数是 2，不是 8
 
-# ② 手工构造块对角因果偏置，从 SDPA 分支复现文档隔离语义
-doc_of_token = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1])   # 前 4 个 token 属文档 A，后 4 个属文档 B
-pos = torch.arange(T)
-causal = pos.view(-1, 1) >= pos.view(1, -1)            # j <= i 才可见
-same_doc = doc_of_token.view(-1, 1) == doc_of_token.view(1, -1)
-neg = torch.finfo(torch.float).min
-bias = torch.where(causal & same_doc, 0.0, neg).view(1, 1, T, T)
-
-# 变异文档 A 的内容，文档 B 的 token 保持不变
-ids2 = ids.clone()
-ids2[0, :4] = torch.randint(0, 512, (4,))
-
-h1 = model(input_ids=ids,  attention_bias=bias, output_hidden_states=True).hidden_states[-1]
-h2 = model(input_ids=ids2, attention_bias=bias, output_hidden_states=True).hidden_states[-1]
-h3 = model(input_ids=ids2, output_hidden_states=True).hidden_states[-1]  # 不加文档偏置
-
-print("加文档掩码：文档B(后4位置)不变:", torch.allclose(h1[0, 4:], h2[0, 4:], atol=1e-5))
-print("不加掩码：  文档B(后4位置)改变:", not torch.allclose(h2[0, 4:], h3[0, 4:], atol=1e-5))
-print("加文档掩码：文档A(前4位置)改变:", not torch.allclose(h1[0, :4], h2[0, :4], atol=1e-5))
-
-# ③ 对照官方转换函数的语义
-print("cu_doc_lens:", get_cumulative_document_lengths(torch.tensor([[3, 2, 0], [4, 0, 0]])))
-# 预期 tensor([0, 3, 5, 9], dtype=torch.int32)
+# 单独验证 repeat_interleave 的「连续分组」语义
+k = torch.tensor([10.0, 20.0]).view(1, 2, 1, 1)      # 2 个 kv 头
+k_exp = k.repeat_interleave(4, dim=1, output_size=8) # 每个 kv 头复制 4 份
+print(k_exp.flatten())
+# 期望 tensor([10., 10., 10., 10., 20., 20., 20., 20.])
 ```
 
 **需要观察的现象**：
 
-1. ① 打印 `断言触发: flash-attn is required for document masking`——证明分支 1 对运行环境的硬要求，也证明 `flash_attention=False` 时 `flash_attn_varlen_func` 根本不会被赋值。
-2. ② 三个布尔值依次为 `True / True / True`：
-   - 加了文档掩码后，**改文档 A 不影响文档 B 的 hidden states**（隔离生效）；
-   - 不加掩码时，改文档 A 会改变文档 B 的输出（跨文档泄漏存在）；
-   - 文档 A 自身的输出当然随内容改变（隔离不是互相看不见自己）。
-3. ③ 打印 `tensor([0, 3, 5, 9], dtype=torch.int32)`——与 4.3.2 的手工推演一致。
+- `att_proj.out_features` 从 MHA 的 `3 × d_model = 384` 缩到 `192`；
+- KV Cache 第一维形状 `(2, 2, 16, 16)`：头数维是 **2**——GQA 的省显存效果直接体现在缓存形状上；
+- `repeat_interleave` 展开后 q 头 0-3 对应 kv 头 0、q 头 4-7 对应 kv 头 1。
 
-**预期结果**：如上。② 的理论依据：`attention_bias` 是 float 张量，`forward` 会把它原样传给 SDPA 作为 `attn_mask`（本讲 4.1 精读过），`finfo.min` 位置在 softmax 后权重为 0。注意手工掩码必须用 `torch.finfo(torch.float).min` 而不是 `float("-inf")`——SDPA 遇 `-inf` 可能产生 NaN（[olmo/model.py:L1373-L1376](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L1373-L1376) 的注释明确警告了这一点）。
+**预期结果**：以上注释中的每个期望值。若把 `n_kv_heads` 改为 `1`（MQA），`att_proj.out_features` 应变为 `128 + 16 + 16 = 160`，缓存形状变为 `(2, 1, 16, 16)`。CPU 即可完成，待本地验证。
 
-**GPU + flash-attn 环境（待本地验证）**：把 `flash_attention=True`、`init_device="cuda"`，模型与输入搬到 GPU（flash-attn 要求 fp16/bf16），直接调用：
+#### 4.2.5 小练习与答案
 
-```python
-out_varlen = model(input_ids=ids, doc_lens=torch.tensor([[4, 4]]), max_doc_lens=[4, 4])
+1. **问**：`n_kv_heads=1`、`n_kv_heads=None`、`n_kv_heads=n_heads` 分别对应什么注意力形式？
+   **答**：分别是 MQA（所有 q 头共享 1 个 kv 头）、MHA（`effective_n_kv_heads` 回退为 `n_heads`，除非旧开关 `multi_query_attention=True`）、MHA（显式写全）。GQA 是 `1 < n_kv_heads < n_heads` 的中间值，如官方测试中的 `n_kv_heads = n_heads // 2`。
+2. **问**：GQA 在 SDPA 分支要 `repeat_interleave`，flash 分支为什么不用？
+   **答**：`flash_attn_func` 的 kernel 接口原生允许 q 头数多于 kv 头数，直接计算共享映射；而 `F.scaled_dot_product_attention` 要求三者头数一致，只能在进 kernel 前把 kv 头复制到与 q 相同的数目（见 [olmo/model.py:L570-L577](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L570-L577) 的注释与代码）。
+3. **问**：GQA 省的是哪部分显存，不省哪部分？
+   **答**：省 KV Cache（与 \(n_{kv}\) 成正比）和 att_proj 中 k/v 段的参数与优化器状态；不省注意力主体计算量——SDPA 分支中 kv 头仍被展开成 q 头数后再算，flash 分支中 q 与展开后等价。另外 `attention()` 的输出仍是 `n_heads` 个头拼回 `d_model`，attn_out 不变。
+
+### 4.3 文档掩码：doc_lens 驱动的 flash_attn_varlen
+
+#### 4.3.1 概念说明
+
+预训练时一个 `chunk_size` 长度的训练实例通常打包了多篇以 EOS 分隔的文档（u2-l2、u2-l3）。普通因果注意力下，第二篇文档的每个 token 都能「看见」第一篇文档——这在语义上通常是噪声（两篇文档本无关系），也让梯度跨界流动。文档掩码（intra-document masking）把注意力进一步限制在「**同一篇文档内部 + 因果**」，即块对角的因果掩码。
+
+实现上 OLMo 没有走「构造 (B, 头, T, T) 偏置矩阵」的老路，而是借助 FlashAttention 的 **varlen** 接口：把整个 batch 摊平成一条「拼接了若干变长文档」的序列，用每个文档的起止边界告诉 kernel「文档之间不许看」。这既是掩码语义，也天然规避了 \(T\times T\) 矩阵的显存开销。
+
+两个前置约束必须记住：
+
+- **强依赖 flash-attn**：代码用 `assert` 硬性要求（通常意味着需要 GPU，flash-attn 是 CUDA 实现）；
+- **RoPE 位置不重置**：RoPE 在 `_scaled_dot_product_attention` 分发**之前**、按整段序列统一施加（[olmo/model.py:L623-L625](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L623-L625)；位置由 [olmo/model.py:L307-L324](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L307-L324) 按 `key_len` 全局编号）。也就是说文档掩码只屏蔽「可见性」，第二篇文档的位置编号仍从第一篇之后继续排——这是与「每篇文档从 0 重新编号」不同的设计取舍。
+
+#### 4.3.2 核心流程
+
+doc_lens 的完整数据流（从数据集到 kernel）：
+
+```text
+1. MemMapDataset.__getitem__（generate_doc_lengths=true 时）
+   用 get_document_lengths() 按 EOS 位置切分 → 样本字典 out["doc_lens"]，如 [5, 7]
+2. DataCollator
+   把批内各样本的 doc_lens 右侧补 0 对齐到 max_docs，堆叠 →
+   批字典 doc_lens: (B, max_docs)，max_doc_lens: 每行最大文档长组成的列表
+3. Trainer.model_forward
+   batch.get("doc_lens") / batch.get("max_doc_lens") 原样传给模型 forward
+4. OLMo.forward
+   两者都非 None 时：max_doc_len = max(max_doc_lens)；
+   cu_doc_lens = get_cumulative_document_lengths(doc_lens)
+5. 逐 block 透传 max_doc_len / cu_doc_lens → attention() → _scaled_dot_product_attention()
+6. varlen 分支：把 q/k/v 从 (B, 头, T, 头维) 摊平成 (B*T, 头, 头维)，
+   连同 cu_doc_lens 边界交给 flash_attn_varlen_func，causal=True
 ```
 
-预期现象：不传 `attention_mask`、不传 `attention_bias`（分支 1 的 `assert attn_mask is None` 要求），走真正的 `flash_attn_varlen_func` 路径；其输出应与 ② 中手工偏置的结果在浮点容差内一致（两者数学等价，实现不同）。完整对照可参考 [tests/model_test.py:L206-L279](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/tests/model_test.py#L206-L279) 对 flash/非 flash 等价性的断言方式。本实践无 GPU 时停在 ①②③ 即可，③ 之后的 varlen 部分待本地验证。
+`get_cumulative_document_lengths` 的换算是理解第 4→6 步的钥匙。设 `doc_lens = [[5, 7], [3, 9]]`、`T=12`、`B=2`：
 
-#### 4.3.5 小练习与答案
+- `masked_select(doc_lens != 0)` 剔除补 0 的槽位并按行主序摊平 → `[5, 7, 3, 9]`；
+- `cumsum` → `[5, 12, 15, 24]`，即每篇文档在摊平序列中的**结束下标**；
+- 前面补 `0` → `[0, 5, 12, 15, 24]`，这就是 varlen API 要求的「累积长度」格式，恰好对应 4 篇文档 `[0,5) [5,12) [12,15) [15,24)`。
 
-**练习 1**：`doc_lens` 与 `max_doc_lens` 只传其中一个会发生什么？为什么要设计成「必须成对」？
+由于第 6 步把 batch 摊平成 `B*T` 行（也是行主序），两侧的下标体系完全对齐。注意每个样本行的 doc_lens 之和必须等于该行实际长度，否则边界覆盖不满 `B*T`。
 
-**答案**：`forward` 在 [olmo/model.py:L1312](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L1312) 用 `and` 连接两个条件，只传一个时 `max_doc_len`/`cu_doc_lens` 保持 `None`，文档掩码**静默关闭**，模型照常训练——没有任何报错。成对设计的原因：`cu_doc_lens` 描述「文档边界在哪」，`max_doc_len` 供 kernel 做调度（单段最大长度），两者缺一不可；而静默关闭的坑需要靠「训练日志中 doc_lens 相关统计」或单元测试来防。
+#### 4.3.3 源码精读
 
-**练习 2**：为什么文档掩码不沿用「物化 \( T \times T \) 偏置」的方案（就像 4.3.4 实践 ② 那样），而要依赖 flash-attn varlen？
+**代码点 1：doc_lens 的出生地——按 EOS 切分。** `get_document_lengths` 用 EOS 位置数组做差分得到每篇文档长度；末尾无 EOS 时把最后一个位置补为边界：
 
-**答案**：功能上两者等价，工程上差异巨大：物化偏置显存 \( O(T^2) \)（T=4096 时一个 head 一份就是千万级元素，乘 batch、乘头数），且大 dtype.min 矩阵参与 AMP 转换易踩 NaN 问题；varlen 只需要一维的 `cu_doc_lens`（\( O(\text{docs}) \)）和 `max_doc_len`，完全交给 kernel 处理。代价是引入 flash-attn 硬依赖（GPU 才能装）且不支持与显式 attn_mask 叠加——典型的空间换依赖取舍。
+[olmo/data/util.py:L122-L130](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/data/util.py#L122-L130)
 
-**练习 3**：`doc_lens = [[5, 0], [3, 2]]`，`max_doc_lens = [5, 3]`。求 `cu_doc_lens` 与 `max_doc_len`，并说明 batch 里每个 token 各属于哪个文档。
+MemMapDataset 在 `generate_doc_lengths` 开启（且配置了 eos_token_id）时把它挂进每个样本：
 
-**答案**：`masked_select` 取 `[5, 3, 2]`，`cumsum` 得 `[5, 8, 10]`，补首 0：`cu_doc_lens = [0, 5, 8, 10]`；`max_doc_len = max(5, 3) = 5`。token 流共 10 个：位置 0–4（实例 1）是文档 1；位置 5–7（实例 2 前半）是文档 2；位置 8–9（实例 2 后半）是文档 3。kernel 为这三段各自独立计算因果注意力。
+[olmo/data/memmap_dataset.py:L217-L219](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/data/memmap_dataset.py#L217-L219)
 
----
+**代码点 2：collator 的对齐与堆叠。** 各样本文档数不同，右侧补 0 到批内最大文档数；同时记录每行的最大文档长度：
 
-## 5. 综合实践
+[olmo/data/collator.py:L111-L115](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/data/collator.py#L111-L115)
 
-**任务：给一个「双文档打包序列」做注意力隔离审计。** 把本讲三块知识串起来：用 GQA 模型 + 文档掩码（CPU 下用等价的手工偏置），验证文档隔离语义，并量化 GQA 的参数收益。
+[olmo/data/collator.py:L133-L136](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/data/collator.py#L133-L136)
+
+**代码点 3：训练循环的接线。** `model_forward` 用 `batch.get(...)` 按需取出（批里没有就传 None，自动退回普通注意力）：
+
+[olmo/train.py:L731-L741](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/train.py#L731-L741)
+
+**代码点 4：forward 签名与文档说明。** `doc_lens` 形状 `(batch_size, max_docs)`，`max_doc_lens` 是批内每个实例的最大文档长度序列：
+
+[olmo/model.py:L1253-L1265](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L1253-L1265)
+
+[olmo/model.py:L1295-L1297](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L1295-L1297)
+
+**代码点 5：换算成 varlen 边界。** 两者都提供才启用文档掩码；`max_doc_len` 取全批最大（varlen 的 `max_seqlen` 只能大不能小）：
+
+[olmo/model.py:L1310-L1314](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L1310-L1314)
+
+[olmo/torch_util.py:L150-L160](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/torch_util.py#L150-L160)
+
+**代码点 6：varlen 分支本体。** 三个要点：两个 `assert`（必须装 flash-attn；不能同时给 attn_mask）；`(B, 头, T, 头维)` 先 transpose 再 view 摊平成 `(B*T, 头, 头维)`；q 与 k/v 用同一套 `cu_doc_lens` 和 `max_doc_len`，`causal=is_causal` 保持文档内因果：
+
+[olmo/model.py:L548-L563](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L548-L563)
+
+这里 `is_causal` 仍是 `attention_bias is None`（4.1.3 代码点 6）——启用文档掩码的训练批若不带 padding bias，就是「文档内 + 因果」的组合，符合预训练预期。
+
+**代码点 7：逐层透传。** 单块路径与 block group 路径都把两个参数原样下发到每个 block：
+
+[olmo/model.py:L1384-L1411](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L1384-L1411)
+
+[olmo/model.py:L1029-L1052](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L1029-L1052)
+
+**代码点 8：不支持清单。** llama block 重写版里直接抛错（条件比基类的 `and` 更严，用 `or`）；基类分支还要求 `attn_mask is None`——padding 掩码与文档掩码不能同时用：
+
+[olmo/model.py:L899-L902](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L899-L902)
+
+#### 4.3.4 代码实践：验证「文档间不互相注意」
+
+**实践目标**：把一段序列切成两篇文档，对比「普通因果注意力」与「文档掩码」两种设置下的隐状态，验证：**第一篇文档的输出完全不变，第二篇文档的输出发生改变**（因为因果性本来就禁止第一篇「看未来」，而第二篇原本能回头看第一篇）。
+
+由于真·文档掩码分支 `assert` 要求 flash-attn（实践中需要 GPU），本实践分 A、B 两部分：A 用 `attention_bias` 在 CPU 上构造**数学等价**的块对角因果掩码（走 SDPA 分支）；B 在有 flash-attn 的环境里走真路径。
+
+**操作步骤 A（CPU 可跑，示例代码）**：
 
 ```python
 import torch
 from olmo.config import ModelConfig
 from olmo.model import OLMo
 
-torch.manual_seed(42)
+torch.manual_seed(0)
+cfg = ModelConfig(
+    d_model=128, n_heads=8, n_kv_heads=2, n_layers=2,
+    vocab_size=512, embedding_size=512,
+    rope=True, flash_attention=False, init_device="cpu",
+)
+model = OLMo(cfg).eval()
 
-def build(n_kv_heads):
-    cfg = ModelConfig(
-        d_model=64, n_heads=4, n_kv_heads=n_kv_heads, n_layers=2,
-        vocab_size=512, embedding_size=None, max_sequence_length=64,
-        rope=True, flash_attention=False,
-        attention_dropout=0.0, residual_dropout=0.0, embedding_dropout=0.0,
-        init_device="cpu",
-    )
-    return OLMo(cfg).eval()
+T, doc1, doc2 = 12, 5, 7            # 两篇文档：位置 0-4 / 5-11
+input_ids = torch.randint(0, cfg.vocab_size, (1, T))
 
-gqa, mha = build(2), build(None)
-print(f"GQA 参数量 {gqa.num_params():,} vs MHA {mha.num_params():,}（差 {mha.num_params()-gqa.num_params():,}）")
+# 基线：普通因果注意力
+with torch.inference_mode():
+    out_plain = model(input_ids, output_hidden_states=True)
 
-T, split = 8, 4                                # 一个实例 = 文档 A(4) + 文档 B(4)
-ids = torch.randint(0, 512, (1, T))
-doc = torch.tensor([0]*split + [1]*(T-split))
-pos = torch.arange(T)
-causal = pos.view(-1, 1) >= pos.view(1, -1)
-same_doc = doc.view(-1, 1) == doc.view(1, -1)
-bias = torch.where(causal & same_doc, 0.0, torch.finfo(torch.float).min).view(1, 1, T, T)
+# 手工构造「块对角 + 因果」的加性 bias（与 causal_attention_bias 同款做法：
+# 屏蔽位填 finfo.min 而不是 -inf，出处见 olmo/model.py:L375-L381）
+neg = torch.finfo(torch.float).min
+bias = torch.full((1, 1, T, T), neg)
+for s, e in ((0, doc1), (doc1, T)):
+    for i in range(s, e):
+        for j in range(s, i + 1):
+            bias[0, 0, i, j] = 0.0
 
-ids_mut = ids.clone(); ids_mut[0, :split] = torch.randint(0, 512, (split,))  # 只改文档 A
+with torch.inference_mode():
+    out_masked = model(input_ids, attention_bias=bias, output_hidden_states=True)
 
-with torch.no_grad():
-    base   = gqa(input_ids=ids,     attention_bias=bias).logits
-    mut    = gqa(input_ids=ids_mut, attention_bias=bias).logits
-    nomask = gqa(input_ids=ids_mut).logits
-
-print("隔离生效（B 段 logits 不随 A 改变）:", torch.allclose(base[0, split:], mut[0, split:], atol=1e-5))
-print("泄漏存在（无掩码时 B 段 logits 改变）:", not torch.allclose(mut[0, split:], nomask[0, split:], atol=1e-5))
+h_plain, h_masked = out_plain.hidden_states[-1], out_masked.hidden_states[-1]
+print("doc1 max diff:", (h_plain[0, :doc1] - h_masked[0, :doc1]).abs().max().item())
+print("doc2 max diff:", (h_plain[0, doc1:] - h_masked[0, doc1:]).abs().max().item())
 ```
 
-**审计清单**：
+**需要观察的现象**：
 
-1. **GQA 收益**（4.2）：打印两个模型的 `num_params()`，差值应恰好等于每层 `att_proj` 的缩减量 × 层数。手算验证：权重部分每层差 \( 2 \cdot (n_h - n_{kv}) \cdot d_h \cdot d_{model} = 2 \times 2 \times 16 \times 64 = 4096 \)；本示例未显式设置 `include_bias`，默认为 `True`（[olmo/config.py:L385](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/config.py#L385)），`att_proj` 的 bias 也随输出宽度从 192 缩到 128、再差 64；故每层合计 4160、两层共 8320。若对不上，检查 `attn_out`、MLP 与嵌入是否被误算（它们都不随 KV 头数变）。
-2. **隔离语义**（4.3）：`True / True`。思考：为什么文档 A（前 4 个位置）的 logits 在有无掩码两种情况下都随自身内容改变，而文档 B 的行为却截然不同？
-3. **分支确认**（4.1）：在 `gqa.transformer.blocks[0]` 上检查 `flash_attn_func is None`；给同一模型传 `attention_mask`（全 1），确认与不传时 logits 一致——掩码的「无操作」路径。
-4. **进阶（待本地验证，需 GPU + flash-attn）**：设 `flash_attention=True`，直接传 `doc_lens=torch.tensor([[4,4]])`、`max_doc_lens=[4,4]` 走真 varlen 分支，与手工偏置的输出对比，验证两条路径数学等价。
+- 传入 bias 后 `is_causal` 变为 False（4.1.3 代码点 6），因果结构改由 bias 承载——所以 bias 里必须**同时**写入块对角与因果两种约束（上面循环里 `j <= i` 就是因果）。
+- `hidden_states[-1]` 是 `ln_f` 之后的最终隐状态（`output_hidden_states=True` 时逐块收集，末尾追加 post-`ln_f` 一份）。
+
+**预期结果**：`doc1 max diff` 为 0（或极小浮点误差）——位置 0-4 的注意力在两种设置下可见范围完全相同；`doc2 max diff` 明显大于 0——位置 5-11 在基线里能注意到位置 0-4，被掩码后不再可见。CPU 即可运行，待本地验证。
+
+**操作步骤 B（真路径，需要 `pip install flash-attn`，通常需 GPU；无此环境则记录为待本地验证）**：
+
+```python
+doc_lens = torch.tensor([[doc1, doc2]])     # 形状 (B, max_docs)
+max_doc_lens = [doc1, doc2]                  # 与 collator 产出的格式一致
+with torch.inference_mode():
+    out_doc = model(input_ids, doc_lens=doc_lens, max_doc_lens=max_doc_lens,
+                    output_hidden_states=True)
+h_doc = out_doc.hidden_states[-1]
+print("doc1 max diff:", (h_plain[0, :doc1] - h_doc[0, :doc1]).abs().max().item())
+print("doc2 max diff:", (h_plain[0, doc1:] - h_doc[0, doc1:]).abs().max().item())
+```
+
+**预期结果（B）**：现象与 A 相同——文档 1 差异接近 0（两次走的是不同 kernel，允许浮点级微小差异），文档 2 差异显著。若在未装 flash-attn 的 CPU 环境运行 B，会在 [olmo/model.py:L549](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L549) 的 `assert` 处抛出 `AssertionError: flash-attn is required for document masking`——这本身就是一个值得记录的观察点。
+
+#### 4.3.5 小练习与答案
+
+1. **问**：`doc_lens = [[2, 3]]`（`T=5`）时，`cu_doc_lens` 等于什么？
+   **答**：`masked_select` 得 `[2, 3]`，`cumsum` 得 `[2, 5]`，前面补 0 → `[0, 2, 5]`，对应两篇文档 `[0,2)` 与 `[2,5)`。
+2. **问**：为什么文档掩码分支 `assert attn_mask is None`？llama block 又是什么行为？
+   **答**：代码层面是 [olmo/model.py:L550](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L550) 的硬性断言：官方只实现了「无加性 bias」的 varlen 路径；从 varlen 的摊平语义看，padding 位置不属于任何文档，也难以在文档边界框架里表达。llama block 则在重写的 `_scaled_dot_product_attention` 里对文档掩码直接抛 `NotImplementedError`（条件为 `or`，任一参数非 None 即报错）。
+3. **问**：启用文档掩码后，第二篇文档的 RoPE 位置编号会从 0 重新开始吗？
+   **答**：不会。RoPE 在 `attention()` 里、进入分发函数**之前**按整段序列统一施加（[olmo/model.py:L623-L625](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L623-L625)），位置由 `key_len` 全局编号（[olmo/model.py:L307-L324](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L307-L324)）。文档边界只改变注意力的可见范围，不改变位置编号。
+
+## 5. 综合实践
+
+**综合任务：给你的 GQA 小模型装上「文档感知」，并写出一份分支与掩码的实验报告。**
+
+把 4.2.4 与 4.3.4 的代码合并成一个脚本，完成以下三组实验并回答问题：
+
+1. **构建模型**：`d_model=128, n_heads=8, n_kv_heads=2, n_layers=2, rope=True, flash_attention=False`，`eval()` 模式。
+2. **实验一（GQA 形状审计）**：打印 `att_proj` 输出宽度、`cfg.effective_n_kv_heads`、一次 `use_cache=True` 前向的 `attn_key_values[0][0].shape`，并按 4.2.1 的公式手工核算该模型相对于 MHA 版本省下的 KV Cache 比例（应为 1/4）与 att_proj 参数量之比（192/384）。
+3. **实验二（文档掩码语义验证）**：构造 `T=12`、文档切分 `(5, 7)` 的输入，分别运行「无掩码基线」「attention_bias 块对角因果掩码（CPU）」「doc_lens/max_doc_lens 真路径（需 flash-attn，无则记录 AssertionError 的报错信息作为结论之一）」三份前向，用 `output_hidden_states=True` 汇出一张逐位置差异表：12 个位置上，掩码版本与基线最终隐状态的最大绝对差。
+4. **写结论**（各一两句话即可）：为什么文档 1 的差异为 0 而文档 2 不为 0？你的环境实际命中了 `_scaled_dot_product_attention` 的哪条分支，依据是什么？
+
+**预期结果**：逐位置差异表应呈现「前 5 个位置全 0、后 7 个位置非零」的结构；GQA 形状审计与 4.2.4 的期望值一致。整个任务 CPU 可完成（实验二的真路径除外），真路径部分待本地验证。
 
 ## 6. 本讲小结
 
-- `OLMoBlock.attention()` 是共享的「装配线」：QK-norm → 多头重排（q 按 `n_heads`、k/v 按 `effective_n_kv_heads`）→ KV Cache 拼接 → RoPE → 偏置整理，真正的计算交给可被子类重写的 `_scaled_dot_product_attention`。
-- 计算分支按优先级三选一：文档掩码（`flash_attn_varlen_func`）> 普通 FlashAttention（`flash_attn_func`，要求无 attn_mask）> PyTorch SDPA 兜底；`flash_attention=True` 但包未安装时**静默**退到 SDPA。
-- GQA 由 `n_kv_heads` 配置（`None`=MHA、1=MQA、中间值=GQA）：投影层用 `fused_dims` 变窄，SDPA 分支用 `repeat_interleave`（连续复制，保持头配对语义）把 KV 头扩展到与 Q 对齐；flash-attn 原生支持 GQA 无需复制；RoPE 作用于头维度，天然兼容。
-- 文档掩码防止打包序列跨文档泄漏：`doc_lens`/`max_doc_lens` 必须成对传入，经 `get_cumulative_document_lengths` 变成一维累积边界 `cu_doc_lens`，由 varlen kernel 按文档独立计算因果注意力；硬约束是需要 flash-attn 且不能叠加显式 attn_mask，Llama block 直接 `NotImplementedError`。
-- 掩码数值安全的两条纪律：偏置用 `finfo.min` 而非 `-inf`（SDPA 遇 `-inf` 出 NaN），AMP 降精度后用 `ensure_finite_` 兜底。
-- RoPE 在 Cache 拼接之后施加——KV Cache 存未旋转的 K，每步对整段重旋转，与 HF「先旋转再缓存」不同但等价。
+- `OLMoBlock.attention()` 是两种 block 共用的注意力入口：头重排 → layer_past 拼接 → RoPE → bias 切片/转型 → 分发 → 合并头 → `attn_out` 投影；llama block 只重写了最底层的 `_scaled_dot_product_attention`（朴素 matmul 实现）。
+- `_scaled_dot_product_attention` 三分支按优先级选择：文档掩码（`flash_attn_varlen_func`，要求 flash-attn 且无 attn_mask）→ `flash_attn_func`（要求装了包且无 attn_mask）→ PyTorch SDPA。`flash_attention=True` 但缺包时**静默**回落 SDPA。
+- `is_causal = (attention_bias is None)`：无 bias 用算子内置因果，有 bias 则掩码语义完全由 bias 张量承载；AMP 下 bias 的 dtype 治理靠 `_cast_attn_bias` + `ensure_finite_` 防 NaN。
+- GQA 由 `n_kv_heads` 配置驱动、`effective_n_kv_heads` 仲裁（与旧开关 `multi_query_attention` 冲突时报错）；att_proj 的 k/v 段宽度与 KV Cache 形状都随 kv 头数缩小。SDPA 分支用 `repeat_interleave` 连续分组展开 kv 头，flash-attn 原生支持 GQA 无需展开。
+- 文档掩码的数据链是：MemMapDataset 按 EOS 产出 `doc_lens` → collator 补 0 堆叠成 `(B, max_docs)` → `model_forward` 透传 → `get_cumulative_document_lengths` 换算成 varlen 边界 → `flash_attn_varlen_func` 实现文档内因果注意力；llama block 与「带 padding bias」两种情形明确不支持。
+- 验证「文档间不互相注意」的关键观察：掩码前后第一篇文档的隐状态不变、第二篇改变——因为因果性本来就单向，被切断的只有第二篇向第一篇的回望。
 
 ## 7. 下一步学习建议
 
-本讲读完，注意力这一层已经通透。下一讲 **u3-l5（Block 形态）** 会把镜头拉远：对比 `OLMoSequentialBlock` 与 `OLMoLlamaBlock` 的归一化位置（pre/post-norm）与投影组织差异，以及 `OLMoBlockGroup` 如何按 `block_group_size` 把多个 block 打组配合 FSDP——你在本讲见过的「Llama block 重写 `_scaled_dot_product_attention`」正是那里的主角之一。
-
-再往后，**u3-l6（forward 全流程与 KV Cache）** 把本讲 4.1 提到的 `use_cache`/`layer_past`/`present` 串成完整的增量解码故事，并解释 `attention_bias` 的切片窗口 `[:, :, key_len - query_len : key_len, :key_len]` 在两步生成中如何工作。
-
-建议顺带阅读的源码：
-
-- [olmo/data/util.py](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/data/util.py) 的 `get_document_lengths`——doc_lens 生产端的另一半。
-- [tests/model_test.py](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/tests/model_test.py) 的 `test_forward` / `test_flash_attn` / `test_generate`——官方对「三条分支数学等价」的完整断言方式。
+下一讲（u3-l5）**Block 形态：sequential、llama 与 block group** 将把本讲的 `OLMoBlock` 放回整体结构中：对比 `OLMoSequentialBlock` 与 `OLMoLlamaBlock` 的归一化位置差异（本讲已见其注意力实现差异），以及 `block_group_size` 如何把多个 block 打组以减少 Python 层循环开销。之后再进入 u3-l6 **OLMo.forward 全流程与 KV Cache**，把本讲出现的 `layer_past`/`use_cache` 放进完整前向流程中理解。建议阅读顺序：先重读本讲 4.1.3 代码点 9 所在的 `OLMoSequentialBlock.forward`，再读 `OLMoLlamaBlock.forward`（[olmo/model.py:L921-L977](https://github.com/allenai/OLMo/blob/090253dac6688f2532509daa7aa2eb5fae50e956/olmo/model.py#L921-L977)），带着「归一化在哪一步」的问题去看，衔接最顺。
