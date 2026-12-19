@@ -68864,8 +68864,8 @@
       "mode": "incremental",
       "tutorial_path": "tutorials/deepspeedai/DeepSpeed/DeepSpeed-tutorial",
       "last_head": "d35828032bb82c8973802c26f1d59e7cd2443996",
-      "last_run_at": "2026-12-18T21:03:04Z",
-      "last_error": "ClaudeRunnerError: agent 非零退出（分类匹配）：\nol_input\":{\"command\":\"git diff --stat d35828032bb82c8973802c26f1d59e7cd2443996..d37cb2876bc05f8f8fb4d041b522aefbe3d9202a | tail -5 && echo '---' && git diff --name-only d35828032bb82c8973802c26f1d59e7cd2443996..d37cb2876bc05f8f8fb4d041b522aefbe3d9202a | grep -v '^tests/' | grep -v "
+      "last_run_at": "2026-12-19T02:03:07Z",
+      "last_error": "ClaudeRunnerError: agent 非零退出（分类匹配）：\n[claude-code:unrecognized_model] {\"model\":\"glm-5.3\",\"query_source\":\"sdk\"}\n\n{\"duration_api_ms\":608306,\"stop_reason\":\"max_tokens\",\"session_id\":\"e077123e-8214-4d08-a768-8091c08b61b4\",\"total_cost_usd\":3.1013151999999993,\"usage\":{\"input_tokens\":156869,\"cache_creation_input_tokens\":0,\"ca"
     },
     "triple-mu/fast-ulysses": {
       "prompt_hash": "b21aef51792b02df",
@@ -69493,8 +69493,8 @@
       "mode": "incremental",
       "tutorial_path": "tutorials/allenai/open-instruct/open-instruct-tutorial",
       "last_head": "095d931f5d2f3ffe02a682d272c012f4feb21767",
-      "last_run_at": "2026-12-18T21:03:04Z",
-      "last_error": "ClaudeRunnerError: agent 非零退出（分类匹配）：\n[claude-code:unrecognized_model] {\"model\":\"glm-5.3\",\"query_source\":\"sdk\"}\n\n{\"duration_api_ms\":431943,\"stop_reason\":\"max_tokens\",\"session_id\":\"fcbf4f64-ee03-4b1e-b81a-b1e8d4c5970f\",\"total_cost_usd\":3.004228,\"usage\":{\"input_tokens\":189220,\"cache_creation_input_tokens\":0,\"cache_read_i"
+      "last_run_at": "2026-12-19T02:03:07Z",
+      "last_error": "ClaudeRunnerError: agent 非零退出（分类匹配）：\ns\":0},\"server_tool_use\":{\"web_search_requests\":0,\"web_fetch_requests\":0},\"service_tier\":\"standard\",\"cache_creation\":{\"ephemeral_1h_input_tokens\":0,\"ephemeral_5m_input_tokens\":0},\"inference_geo\":\"\",\"iterations\":[],\"speed\":\"standard\",\"fallback_credit\":null},\"modelUsage\":{\"glm-5.3\":{\""
     },
     "allenai/OLMo-core": {
       "prompt_hash": "b21aef51792b02df",
@@ -69694,36 +69694,46 @@
           "error": null
         },
         "u10-l6": {
+          "status": "done",
+          "action": "new",
+          "retries": 0,
+          "cost": 2.1246847999999994,
+          "error": null
+        },
+        "u10-l7": {
+          "status": "done",
+          "action": "new",
+          "retries": 0,
+          "cost": 1.25534,
+          "error": null
+        },
+        "u10-l8": {
+          "status": "done",
+          "action": "new",
+          "retries": 0,
+          "cost": 1.9547104,
+          "error": null
+        },
+        "u10-l9": {
+          "status": "done",
+          "action": "new",
+          "retries": 0,
+          "cost": 2.0563904,
+          "error": null
+        },
+        "u10-l10": {
+          "status": "done",
+          "action": "new",
+          "retries": 0,
+          "cost": 2.3130008,
+          "error": null
+        },
+        "u11-l1": {
           "status": "failed",
           "action": "new",
           "retries": 0,
           "cost": null,
-          "error": "quota: API 额度/限流耗尽：\n[claude-code:unrecognized_model] {\"model\":\"glm-5.3\",\"query_source\":\"sdk\"}\n\n{\"duration_api_ms\":0,\"stop_reason\":\"stop_sequence\",\"session_id\":\"6e74e1e9-33b1-40ed-a9c1-49f5136dad40\",\"total_co"
-        },
-        "u10-l7": {
-          "status": "pending",
-          "action": "new",
-          "retries": 0
-        },
-        "u10-l8": {
-          "status": "pending",
-          "action": "new",
-          "retries": 0
-        },
-        "u10-l9": {
-          "status": "pending",
-          "action": "new",
-          "retries": 0
-        },
-        "u10-l10": {
-          "status": "pending",
-          "action": "new",
-          "retries": 0
-        },
-        "u11-l1": {
-          "status": "pending",
-          "action": "new",
-          "retries": 0
+          "error": "quota: API 额度/限流耗尽：\n[claude-code:unrecognized_model] {\"model\":\"glm-5.3\",\"query_source\":\"sdk\"}\n\n{\"duration_api_ms\":0,\"stop_reason\":\"stop_sequence\",\"session_id\":\"691c2d24-20ff-4f5b-9f00-7e44dcff6433\",\"total_co"
         },
         "u11-l2": {
           "status": "pending",
@@ -69747,7 +69757,7 @@
       "mode": "incremental",
       "tutorial_path": "tutorials/allenai/OLMo-core/OLMo-core-tutorial",
       "last_head": "adeccd3654097d6b8541f65fce5de53b68551c95",
-      "last_run_at": "2026-12-18T21:03:04Z",
+      "last_run_at": "2026-12-19T02:03:07Z",
       "last_error": "quota exhausted; will resume next window"
     },
     "allenai/olmocr": {
@@ -69971,21 +69981,22 @@
           "error": null
         },
         "u7-l3": {
-          "status": "failed",
+          "status": "done",
           "action": "new",
           "retries": 0,
-          "cost": null,
-          "error": "quota: API 额度/限流耗尽：\n[claude-code:unrecognized_model] {\"model\":\"glm-5.3\",\"query_source\":\"sdk\"}\n\n{\"duration_api_ms\":0,\"stop_reason\":\"stop_sequence\",\"session_id\":\"70dc1913-ac83-4d8b-b82a-57000a4dc9c9\",\"total_co"
+          "cost": 1.0172776000000001,
+          "error": null
         }
       },
       "manifest_head": "f7cfe4c22098b154c76b6ec950d1c0a464eecf8d",
       "prev_head": null,
-      "phase": "workers",
+      "phase": "done",
       "mode": "full",
       "tutorial_path": "tutorials/allenai/olmocr/olmocr-tutorial",
       "last_head": "f7cfe4c22098b154c76b6ec950d1c0a464eecf8d",
-      "last_run_at": "2026-12-18T21:03:04Z",
-      "last_error": "quota exhausted; will resume next window"
+      "last_run_at": "2026-12-19T02:03:07Z",
+      "last_error": null,
+      "abandoned": []
     },
     "allenai/OLMo": {
       "prompt_hash": "b21aef51792b02df",
@@ -70005,31 +70016,39 @@
           "error": null
         },
         "u1-l3": {
+          "status": "done",
+          "action": "new",
+          "retries": 0,
+          "cost": 1.0599808,
+          "error": null
+        },
+        "u1-l4": {
+          "status": "done",
+          "action": "new",
+          "retries": 0,
+          "cost": 2.1470160000000003,
+          "error": null
+        },
+        "u1-l5": {
+          "status": "done",
+          "action": "new",
+          "retries": 0,
+          "cost": 1.8439008000000003,
+          "error": null
+        },
+        "u2-l1": {
+          "status": "done",
+          "action": "new",
+          "retries": 0,
+          "cost": 1.5447488,
+          "error": null
+        },
+        "u2-l2": {
           "status": "failed",
           "action": "new",
           "retries": 0,
           "cost": null,
-          "error": "quota: API 额度/限流耗尽：\n[claude-code:unrecognized_model] {\"model\":\"glm-5.3\",\"query_source\":\"sdk\"}\n\n{\"duration_api_ms\":0,\"stop_reason\":\"stop_sequence\",\"session_id\":\"eecc883f-b223-48d6-b73a-07ebea09dc84\",\"total_co"
-        },
-        "u1-l4": {
-          "status": "pending",
-          "action": "new",
-          "retries": 0
-        },
-        "u1-l5": {
-          "status": "pending",
-          "action": "new",
-          "retries": 0
-        },
-        "u2-l1": {
-          "status": "pending",
-          "action": "new",
-          "retries": 0
-        },
-        "u2-l2": {
-          "status": "pending",
-          "action": "new",
-          "retries": 0
+          "error": "quota: API 额度/限流耗尽：\n[claude-code:unrecognized_model] {\"model\":\"glm-5.3\",\"query_source\":\"sdk\"}\n\n{\"duration_api_ms\":0,\"stop_reason\":\"stop_sequence\",\"session_id\":\"65a56cdf-5b52-4fa8-b6d8-a23edcd4f7d4\",\"total_co"
         },
         "u2-l3": {
           "status": "pending",
@@ -70193,10 +70212,177 @@
       "mode": "full",
       "tutorial_path": "tutorials/allenai/OLMo/OLMo-tutorial",
       "last_head": "090253dac6688f2532509daa7aa2eb5fae50e956",
-      "last_run_at": "2026-11-19T11:03:04Z",
+      "last_run_at": "2026-12-19T02:03:07Z",
       "last_error": "quota exhausted; will resume next window"
     },
-    "allenai/RL4LMs": {},
+    "allenai/RL4LMs": {
+      "prompt_hash": "b21aef51792b02df",
+      "lectures": {
+        "u1-l1": {
+          "status": "done",
+          "action": "new",
+          "retries": 0,
+          "cost": 0.7532911999999999,
+          "error": null
+        },
+        "u1-l2": {
+          "status": "done",
+          "action": "new",
+          "retries": 0,
+          "cost": 0.8161088,
+          "error": null
+        },
+        "u1-l3": {
+          "status": "done",
+          "action": "new",
+          "retries": 0,
+          "cost": 1.514548,
+          "error": null
+        },
+        "u2-l1": {
+          "status": "done",
+          "action": "new",
+          "retries": 0,
+          "cost": 0.9647816,
+          "error": null
+        },
+        "u2-l2": {
+          "status": "failed",
+          "action": "new",
+          "retries": 0,
+          "cost": null,
+          "error": "quota: API 额度/限流耗尽：\n[claude-code:unrecognized_model] {\"model\":\"glm-5.3\",\"query_source\":\"sdk\"}\n\n{\"duration_api_ms\":0,\"stop_reason\":\"stop_sequence\",\"session_id\":\"12cf9ccd-32fe-4a43-a668-6b04110e93c9\",\"total_co"
+        },
+        "u2-l3": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u3-l1": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u3-l2": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u3-l3": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u3-l4": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u4-l1": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u4-l2": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u4-l3": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u4-l4": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u5-l1": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u5-l2": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u5-l3": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u5-l4": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u5-l5": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u6-l1": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u6-l2": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u6-l3": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u6-l4": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u7-l1": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u7-l2": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u7-l3": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u7-l4": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u7-l5": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        },
+        "u7-l6": {
+          "status": "pending",
+          "action": "new",
+          "retries": 0
+        }
+      },
+      "manifest_head": "97df0bd2f7406a906206c9610aea795fbf52884c",
+      "prev_head": null,
+      "phase": "workers",
+      "mode": "full",
+      "tutorial_path": "tutorials/allenai/RL4LMs/RL4LMs-tutorial",
+      "last_head": "97df0bd2f7406a906206c9610aea795fbf52884c",
+      "last_run_at": "2026-12-19T02:03:07Z",
+      "last_error": "quota exhausted; will resume next window"
+    },
     "allenai/longformer": {},
     "allenai/scispacy": {},
     "allenai/WildDet3D": {},
