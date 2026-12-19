@@ -1,0 +1,675 @@
+{
+  "head": "eacccd4ef3e7ef13d4aa35700e718bd4318ded17",
+  "project": "scispacy",
+  "rationale": "scispaCy 是一个基于 spaCy 的生物医学/科学文本处理库,核心价值集中在\"预处理(自定义分词器+pySBD 断句)→规则式抽取(缩写检测、Hearst 上下位关系)→统计式实体链接(TF-IDF+ANN 候选生成 + EntityLinker)→数据与训练(MedMention/BIO 数据工具、spaCy project 训练工程、PerClassScorer 评估)\"四层。学习路线据此由浅入深:第一单元先让读者完成安装、跑通第一条管线并建立仓库代码地图,同时补齐 spaCy factory/组件/扩展属性这一阅读源码的前置知识;第二单元讲所有下游组件都依赖的分词与断句;第三单元进入最易懂的两类规则抽取组件;第四单元用 5 篇讲义拆解作为项目核心的实体链接(KB 数据结构→UMLS 加工→候选生成→linker 组件→端到端与自定义 KB 扩展),因为 UMLS 真实数据需下载约 1GB,实践任务统一用 tests/fixtures 下的最小 fixture 保证零成本复现;第五单元讲训练数据、project.yml 训练管线与评估体系;最后的专家层覆盖 file_cache 缓存机制、测试体系与架构取舍/兼容性约束。依赖关系沿调用链组织(EntityLinker 依赖缩写检测与候选生成,训练依赖数据工具),确保任意一篇讲义只依赖已讲过的内容。",
+  "units": [
+    {
+      "id": "u1",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [],
+          "filename": "u1-l1-project-overview.md",
+          "id": "u1-l1",
+          "learning_goals": [
+            "能说出 scispaCy 与 spaCy 的关系,以及它针对科学文本做了哪些增强",
+            "能根据任务在 en_core_sci_sm/md/lg/scibert 与 4 个 en_ner_* 专用 NER 模型中做出选择",
+            "知道 scispaCy 提供的自定义管线组件分别输出什么结果、写在 Doc/Span 的哪个扩展属性上"
+          ],
+          "level": "beginner",
+          "minimal_modules": [
+            "项目定位与论文引用",
+            "预训练模型清单(en_core_sci_* 与 en_ner_*)",
+            "附加组件总览(缩写检测、实体链接、上下位关系检测)"
+          ],
+          "order": 1,
+          "practice_task": "安装 scispacy 与 en_core_sci_sm 模型,加载后用一段生物医学摘要运行管线,打印分词、词性与 doc.ents;再加载 en_core_web_sm 处理同一段文本,记录至少 3 处实体识别或分词差异,并简要解释差异来源。",
+          "source_files": [
+            "README.md",
+            "docs/index.md",
+            "pyproject.toml"
+          ],
+          "title": "项目概览:scispaCy 是什么,解决什么问题",
+          "topic": "介绍 scispaCy 的定位——基于 spaCy 的生物医学/科学/临床文本处理管线与模型集合,梳理 8 个预训练模型的适用场景,以及附加管线组件(缩写检测、实体链接、上下位关系检测)的能力边界。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l1"
+          ],
+          "filename": "u1-l2-install-and-first-run.md",
+          "id": "u1-l2",
+          "learning_goals": [
+            "能在隔离的虚拟环境中完成 scispacy 库与模型的安装,并理解库与模型版本必须匹配的原因",
+            "能看懂 pyproject.toml 中的运行时依赖约束(spacy、numpy、nmslib、pysbd 等)",
+            "能通过 Dockerfile 复现实验环境并跑通第一次管线调用"
+          ],
+          "level": "beginner",
+          "minimal_modules": [
+            "pip 安装与模型 URL 安装",
+            "pyproject.toml 依赖与 Python 版本约束",
+            "Dockerfile 分层构建与 requirements.in"
+          ],
+          "order": 2,
+          "practice_task": "创建虚拟环境,安装 scispacy 与 en_core_sci_sm,编写 first_run.py:对 README 中的 SBMA 例句运行管线并打印 token.text、token.pos_、doc.ents;再对照 requirements.in 与 pyproject.toml 写出依赖清单,标注哪些依赖分别服务于分词、断句、链接功能。",
+          "source_files": [
+            "README.md",
+            "pyproject.toml",
+            "requirements.in",
+            "Dockerfile",
+            "scispacy/version.py"
+          ],
+          "title": "安装与首次运行:从零跑通第一条管线",
+          "topic": "讲解 scispacy 的两步安装方式(先装库、再装与库版本匹配的模型 wheel)、Python/spacy/numpy 等版本约束,以及用 Dockerfile 复现环境的做法,并给出第一次调用 nlp() 的最小可运行示例。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l2"
+          ],
+          "filename": "u1-l3-repo-structure-code-map.md",
+          "id": "u1-l3",
+          "learning_goals": [
+            "能画出仓库目录树并说明每个顶层目录的作用",
+            "能把 scispacy/ 下每个 .py 模块与一句话职责对应起来",
+            "能用 scripts/smoke_test.py 串联验证全部模型与组件的正确性"
+          ],
+          "level": "beginner",
+          "minimal_modules": [
+            "scispacy 包模块清单与职责",
+            "scripts 与 evaluation 的命令行工具",
+            "project.yml 训练工程总览",
+            "tests 目录组织"
+          ],
+          "order": 3,
+          "practice_task": "绘制一张仓库目录树,给 scispacy/ 下每个模块补一句中文职责注释;再用检索工具找出所有 @Language.factory / @Language.component 注册点,填写一张\"组件名—注册装饰器—所在文件\"对照表。",
+          "source_files": [
+            "scispacy/__init__.py",
+            "scripts/smoke_test.py",
+            "project.yml",
+            "tests/conftest.py"
+          ],
+          "title": "仓库结构与代码地图",
+          "topic": "自顶向下浏览整个仓库:scispacy/ 包内各模块的职责、scripts/ 与 evaluation/ 的命令行工具、tests/ 的两层测试组织,以及 project.yml + configs/ 构成的训练工程,帮助读者建立\"遇到问题去哪个文件看\"的地图。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l2"
+          ],
+          "filename": "u1-l4-spacy-pipeline-extensions.md",
+          "id": "u1-l4",
+          "learning_goals": [
+            "理解 spaCy 的 factory 机制与 add_pipe 的 config 传参方式",
+            "掌握 Doc.set_extension / Span.set_extension 扩展属性的用法与读取方式",
+            "能区分类组件(factory)与函数组件(component),并知道两者注册与序列化行为的差异"
+          ],
+          "level": "beginner",
+          "minimal_modules": [
+            "Language.factory 与 add_pipe",
+            "Language.component 函数组件",
+            "Doc/Span 扩展属性",
+            "util.py 的模型组装入口"
+          ],
+          "order": 4,
+          "practice_task": "实现一个自定义组件(例如统计文本中的数字 token 数),分别用 @Language.factory 和 @Language.component 两种方式注册并加入管线,验证 Doc 上的自定义扩展属性可用;再用 nlp.to_disk 保存与加载,对比两种注册方式在序列化后的行为差异。",
+          "source_files": [
+            "scispacy/abbreviation.py",
+            "scispacy/custom_sentence_segmenter.py",
+            "scispacy/linking.py",
+            "scispacy/util.py"
+          ],
+          "title": "spaCy 管线与自定义组件机制(读源码的前置课)",
+          "topic": "补齐阅读 scispaCy 源码所需的 spaCy 背景:Language.factory 与 @Language.component 两种注册方式、add_pipe 的配置传递、Doc/Span/Token 扩展属性(set_extension),并直接以 scispaCy 自己的组件注册代码作为实例。"
+        }
+      ],
+      "level": "beginner",
+      "order": 1,
+      "title": "初识 scispaCy:定位、安装与代码地图"
+    },
+    {
+      "id": "u2",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l4"
+          ],
+          "filename": "u2-l1-custom-tokenizer.md",
+          "id": "u2-l1",
+          "learning_goals": [
+            "理解 spaCy 分词器的前缀/中缀/后缀/例外四件套工作机制",
+            "能读懂 combined_rule_tokenizer 中每一条正则改动的动机(括号前瞻、连字符保留、单位后缀等)",
+            "知道 consts.ABBREVIATIONS 如何阻止 'Fig.'、'et al.' 这类 token 被句号切开"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "remove_new_lines 预处理",
+            "combined_rule_prefixes 与括号前瞻",
+            "infix/suffix 正则定制",
+            "tokenizer exceptions 与 ABBREVIATIONS"
+          ],
+          "order": 1,
+          "practice_task": "分别用 spaCy 默认分词器与 combined_rule_tokenizer 处理 5 个含连字符(如 IL-2)、单位(如 5mg)、嵌套括号的科学文本,对齐并记录差异;再在运行时向 ABBREVIATIONS 附加一个新缩写(如 'approx.'),验证分词器不会把它按句号切开,并为你的结论写一个与 test_custom_tokenizer.py 风格一致的断言。",
+          "source_files": [
+            "scispacy/custom_tokenizer.py",
+            "scispacy/consts.py",
+            "tests/custom_tests/test_custom_tokenizer.py"
+          ],
+          "title": "自定义分词器:combined_rule_tokenizer",
+          "topic": "逐段解析 custom_tokenizer.py:如何基于 spaCy 的 prefix/infix/suffix 正则体系改造科学文本分词(括号前瞻、连字符处理、单位与度数后缀、缩写例外),以及 remove_new_lines 预处理的作用。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l1"
+          ],
+          "filename": "u2-l2-sentence-segmentation-pysbd.md",
+          "id": "u2-l2",
+          "learning_goals": [
+            "理解 spaCy 中\"句子边界 = token.is_sent_start\"的表示方式",
+            "能跟踪 pysbd_sentencizer 从字符 span 到 token 标注的完整流程",
+            "知道为什么 'Sec. 2' 与连续换行需要走特殊分支"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "pySBD Segmenter 与 char_span",
+            "is_sent_start 写回逻辑",
+            "缩写与换行的例外分支"
+          ],
+          "order": 2,
+          "practice_task": "加载 en_core_sci_sm,对比默认 parser 断句与加入 pysbd_sentencizer 后的断句结果(测试样例至少包含 'Fig.'、'Sec. 2'、'et al.' 与多行文本),把 doc.sents 逐条打印对齐;再参照 tests/custom_tests/test_custom_segmentation.py 的用例样式,补一个你自己的断句边界用例。",
+          "source_files": [
+            "scispacy/custom_sentence_segmenter.py",
+            "scispacy/consts.py",
+            "tests/custom_tests/test_custom_segmentation.py"
+          ],
+          "title": "基于 pySBD 的句子分割:pysbd_sentencizer",
+          "topic": "解析 custom_sentence_segmenter.py:如何用 pySBD 得到字符级句子区间,再通过 char_span 与 is_sent_start 把句子边界写回 Doc,以及如何借助 consts.ABBREVIATIONS 与换行规则处理 'Fig.' 等特殊情形。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l4",
+            "u2-l1"
+          ],
+          "filename": "u2-l3-utility-whitespace-tokenizer.md",
+          "id": "u2-l3",
+          "learning_goals": [
+            "知道何时用 WhitespaceTokenizer 替换默认分词器(预分词 gold 数据对齐场景)",
+            "理解 create_combined_rule_model 的组装顺序与 save_model 的落盘方式",
+            "了解 scipy 稀疏矩阵 float16 兼容性问题的来龙去脉及其对链接数据格式的影响"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "WhitespaceTokenizer",
+            "create_combined_rule_model 与 save_model",
+            "scipy_supports_sparse_float16"
+          ],
+          "order": 3,
+          "practice_task": "用 WhitespaceTokenizer 替换 en_core_web_sm 的分词器,处理一段空格预分词的文本,验证 token 与 gold 标注逐词对齐(可参考 test_whitespace.py);再调用 create_combined_rule_model() 得到组合模型并用 save_model 保存到本地目录,检查目录里生成了哪些文件。",
+          "source_files": [
+            "scispacy/util.py",
+            "tests/custom_tests/test_whitespace.py"
+          ],
+          "title": "工具函数:WhitespaceTokenizer 与模型组装入口",
+          "topic": "讲解 util.py 的四个工具:预分词数据用的 WhitespaceTokenizer、组装\"默认模型+自定义分词器+断句器\"的 create_combined_rule_model、保存模型的 save_model,以及与 scipy 版本相关的 scipy_supports_sparse_float16 兼容性开关。"
+        }
+      ],
+      "level": "intermediate",
+      "order": 2,
+      "title": "科学文本预处理:分词与断句"
+    },
+    {
+      "id": "u3",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l4"
+          ],
+          "filename": "u3-l1-abbreviation-algorithm.md",
+          "id": "u3-l1",
+          "learning_goals": [
+            "能手动跟踪 find_abbreviation 双指针算法在真实例句上的执行过程",
+            "理解长式/短式候选的两种出现顺序(长式在括号内 vs 括号外)",
+            "掌握 short_form_filter 的三条启发式过滤规则"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "filter_matches 与括号模式",
+            "short_form_filter",
+            "find_abbreviation 双指针算法"
+          ],
+          "order": 1,
+          "practice_task": "手动模拟 find_abbreviation 在 'Spinal and bulbar muscular atrophy (SBMA)' 上的执行,记录每一步 long_index/short_index 的变化;然后针对该函数构造 3 个用例(正常匹配、长式找不到匹配、短式含非字母数字字符),直接调用函数并用断言验证返回的 Span 结果。",
+          "source_files": [
+            "scispacy/abbreviation.py"
+          ],
+          "title": "Schwartz & Hearst 缩写检测算法",
+          "topic": "精读 abbreviation.py 的纯函数部分:filter_matches 的两种括号模式判定、short_form_filter 的过滤条件,以及 find_abbreviation 的双指针回溯匹配算法(要求首字符对齐长式中的词首)。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u3-l1"
+          ],
+          "filename": "u3-l2-abbreviation-detector-pipe.md",
+          "id": "u3-l2",
+          "learning_goals": [
+            "理解组件如何通过 doc._.abbreviations 与 span._.long_form 暴露结果",
+            "掌握 global_matcher 二次扫描解决\"定义只出现一次、缩写多次出现\"问题的思路",
+            "知道 make_serializable=True 时结果如何从 Span 降级为普通 dict 以及这样做的动机"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "Matcher 括号模式与 __call__ 主流程",
+            "find_matches_for 与 global_matcher 全文回填",
+            "make_short_form_serializable",
+            "find 单点查询接口"
+          ],
+          "order": 2,
+          "practice_task": "用 en_core_sci_sm + abbreviation_detector 处理一段含两个以上缩写的摘要,打印 doc._.abbreviations 及每个缩写的 long_form;再把 make_serializable 分别设为 True/False 重复实验,对比 doc._.abbreviations 元素类型的差异并解释为什么多进程 pickle 需要序列化版本;最后参照 test_abbreviation_detection.py 为 find() 接口补一个用例。",
+          "source_files": [
+            "scispacy/abbreviation.py",
+            "tests/test_abbreviation_detection.py"
+          ],
+          "title": "AbbreviationDetector 管线组件与工程细节",
+          "topic": "解读 AbbreviationDetector 类:Matcher 括号模式、find_matches_for 的去重与 global_matcher 二次全文扫描(让后文再次出现的缩写也能挂上定义),以及 make_serializable 的序列化支持。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l4"
+          ],
+          "filename": "u3-l3-hyponym-hearst-patterns.md",
+          "id": "u3-l3",
+          "learning_goals": [
+            "能读懂 spaCy Matcher 的 token 模式语法(POS、LEMMA、OP 量词)",
+            "理解 hypernym/hyponym 位置由 pattern 的 position 字段决定的原因",
+            "掌握名词短语外扩的两条 POS 启发式规则与 conjuncts 并列扩展"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "BASE_PATTERNS/EXTENDED_PATTERNS 模式定义",
+            "Matcher 匹配与 position 分派",
+            "expand_to_noun_compound 与 find_noun_compound_head",
+            "conjuncts 并列扩展"
+          ],
+          "order": 3,
+          "practice_task": "运行 HyponymDetector(extended 分别为 True/False)处理 3 段含 'such as / including / and other' 句式的文本,输出并对比 doc._.hearst_patterns 三元组;然后自己新增一个 Hearst 模式(如 'X is a Y'),复现\"匹配→找中心词→外扩名词短语\"三步,验证能抽出新三元组,并与 tests/test_hyponym_detector.py 的断言风格保持一致。",
+          "source_files": [
+            "scispacy/hyponym_detector.py",
+            "scispacy/hearst_patterns.py",
+            "tests/test_hyponym_detector.py"
+          ],
+          "title": "HyponymDetector 与 Hearst 模式",
+          "topic": "讲解上下位关系抽取:hearst_patterns.py 的 BASE_PATTERNS/EXTENDED_PATTERNS token 模式定义(position: first/last),以及 hyponym_detector.py 中 find_noun_compound_head 与 expand_to_noun_compound 如何把匹配 token 扩展成名词短语并产出 doc._.hearst_patterns 三元组。"
+        }
+      ],
+      "level": "intermediate",
+      "order": 3,
+      "title": "规则式信息抽取:缩写检测与上下位关系"
+    },
+    {
+      "id": "u4",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l4"
+          ],
+          "filename": "u4-l1-knowledge-base-entity.md",
+          "id": "u4-l1",
+          "learning_goals": [
+            "理解 concept_id 与 alias 多对多关系的双索引设计",
+            "能从 JSONL 文件或 Entity 列表两种方式构建 KnowledgeBase",
+            "知道内置 KB 子类只是\"换了默认远程数据路径\"的薄封装"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "Entity NamedTuple",
+            "_iter_entities 输入归一化",
+            "_index_entities 双索引构建",
+            "KB 子族(UmlsKnowledgeBase/Mesh/GO/HPO/RxNorm)"
+          ],
+          "order": 1,
+          "practice_task": "手写 8 个左右 Entity(刻意包含同一 alias 指向多个 concept、概念无 definition 等边界情况),分别用\"列表传入\"和\"写成 JSONL 文件\"两种方式构建 KnowledgeBase,打印验证 cui_to_entity 与 alias_to_cuis 两个索引;再对照 tests/fixtures/umls_test_fixture.json 解释其字段结构与 Entity 的对应关系。",
+          "source_files": [
+            "scispacy/linking_utils.py",
+            "tests/fixtures/umls_test_fixture.json",
+            "tests/fixtures/test_umls_tree.tsv"
+          ],
+          "title": "KnowledgeBase 与 Entity:链接的数据基座",
+          "topic": "精读 linking_utils.py:Entity NamedTuple 的字段定义,_iter_entities 对 JSON/JSONL/实体列表三种输入的归一化,_index_entities 如何建立 cui_to_entity 与 alias_to_cuis 双索引,以及五个内置 KB 子类(UMLS、MeSH、GO、HPO、RxNorm)的默认远程路径。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u4-l1"
+          ],
+          "filename": "u4-l2-umls-parsing-semantic-type-tree.md",
+          "id": "u4-l2",
+          "learning_goals": [
+            "理解 UMLS 官方 RRF 文件的列名自描述机制(MRFILES.RRF)",
+            "掌握 canonical_name 的 ISPREF/TS/STT 判定条件与首选定义源机制",
+            "理解从 DFS 遍历行重建树结构的递归算法与 get_collapsed_type_id_map_at_level 的标签粗化"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "read_umls_file_headers",
+            "read_umls_concepts/types/definitions 三段解析",
+            "DEF_SOURCES_PREFERRED",
+            "construct_umls_tree_from_tsv 与树查询 API"
+          ],
+          "order": 2,
+          "practice_task": "结合 tests/fixtures 下的最小 UMLS fixture,跟踪 read_umls_concepts/read_umls_types/read_umls_definitions 如何逐步填充 concept_details,用断言记录每步前后的字典差异;再用 construct_umls_tree_from_tsv 加载 tests/fixtures/test_umls_tree.tsv,调用 get_nodes_at_depth/get_parent/get_collapsed_type_id_map_at_level 验证树结构与粗化标签映射。",
+          "source_files": [
+            "scispacy/umls_utils.py",
+            "scripts/export_umls_json.py",
+            "scispacy/umls_semantic_type_tree.py",
+            "tests/test_umls_utils.py",
+            "tests/test_umls_semantic_type_tree.py"
+          ],
+          "title": "UMLS 数据解析与语义类型树",
+          "topic": "讲解离线数据加工线:umls_utils.py 如何从 UMLS 释放包的 MRFILES/MRCONSO/MRSTY/MRDEF 解析概念(含 canonical name 判定与首选定义源),scripts/export_umls_json.py 如何导出 JSONL;以及运行时的 umls_semantic_type_tree.py 如何从 DFS 顺序的 TSV 重建语义类型树并支持按深度粗化标签。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u4-l1"
+          ],
+          "filename": "u4-l3-candidate-generation-tfidf-ann.md",
+          "id": "u4-l3",
+          "learning_goals": [
+            "理解\"mention 文本→char 3-gram TF-IDF→ANN 检索→别名到概念归并\"的候选生成链路",
+            "知道 nmslib 的 hnsw/cosinesimil_sparse 关键参数(efSearch、M、efConstruction)的作用与权衡",
+            "理解全零 TF-IDF 向量会导致 knnQueryBatch 崩溃、以及 nmslib_knn_with_zero_vectors 的规避方案"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "LinkerPaths 与远程资源布局",
+            "create_tfidf_ann_index 构建流程",
+            "CandidateGenerator 查询与别名归并",
+            "nmslib_knn_with_zero_vectors",
+            "file_cache.cached_path 的缓存角色"
+          ],
+          "order": 3,
+          "practice_task": "参照 tests/test_candidate_generation.py:用小规模 Entity 构建 KB,在临时目录调用 create_tfidf_ann_index 生成 tfidf_vectorizer/tfidf_vectors/nmslib_index/concept_aliases 四个工件,再从该目录初始化 CandidateGenerator,对 3 个 mention 文本调用生成器并打印 MentionCandidate(concept_id/aliases/similarities);调整 k 与 ef_search 观察返回数量与耗时的变化。",
+          "source_files": [
+            "scispacy/candidate_generation.py",
+            "scispacy/file_cache.py",
+            "tests/test_candidate_generation.py"
+          ],
+          "title": "候选生成:字符 3-gram TF-IDF 与近似最近邻索引",
+          "topic": "精读 candidate_generation.py:LinkerPaths 的远程资源布局、load_approximate_nearest_neighbours_index 如何装配 nmslib HNSW 稀疏索引,CandidateGenerator.__call__ 的\"批查询→别名到概念归并→相似度计算\"流程,以及 create_tfidf_ann_index 从零构建 vectorizer 与索引的完整参数;顺带理解 file_cache.cached_path 在其中的角色。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u3-l2",
+            "u4-l3"
+          ],
+          "filename": "u4-l4-entity-linker-pipe.md",
+          "id": "u4-l4",
+          "learning_goals": [
+            "能解释 span._.kb_ents 中分数的含义(1 减余弦距离)与排序截断规则",
+            "理解 filter_for_definitions 与双阈值设计背后的数据事实(只有约 6.7% 的 UMLS 概念有定义)",
+            "掌握 resolve_abbreviations=True 与 AbbreviationDetector 的协作方式"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "EntityLinker.__init__ 参数语义",
+            "__call__ 主流程与双阈值过滤",
+            "from_kb 类方法",
+            "向后兼容层 umls_linking"
+          ],
+          "order": 4,
+          "practice_task": "用 EntityLinker.from_kb 基于小型自定义 KB(tests/fixtures/umls_test_fixture.json 即可)构建 linker 并挂入管线,对含缩写的文本分别切换 resolve_abbreviations、filter_for_definitions 与 threshold(0.3/0.7),记录 span._.kb_ents 的差异;再通过 linker.kb.cui_to_entity 打印命中概念的完整信息,验证 tests/test_linking.py 中的断言思路。",
+          "source_files": [
+            "scispacy/linking.py",
+            "scispacy/umls_linking.py",
+            "tests/test_linking.py"
+          ],
+          "title": "EntityLinker 管线组件",
+          "topic": "精读 linking.py:EntityLinker 各参数的语义(k、threshold、no_definition_threshold、filter_for_definitions、max_entities_per_mention),__call__ 中\"缩写解析→批量候选→阈值过滤→排序截断\"流程,以及 from_kb 工厂方法的组装方式;同时说明 umls_linking.py 只是向后兼容别名。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u4-l4"
+          ],
+          "filename": "u4-l5-end-to-end-linking-custom-kb.md",
+          "id": "u4-l5",
+          "learning_goals": [
+            "能独立走通\"词表→KB→索引→linker→评估\"的二次开发闭环",
+            "理解 recall@k 指标对候选生成质量的度量方式",
+            "知道五个内置 KB 之外的扩展路径:自定义 JSONL 或 pyobo.get_scispacy_entity_linker"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "create_linker.py 命令行工具",
+            "evaluate_linker.py 的 recall@k 评估",
+            "pyobo 扩展接口",
+            "LinkerPaths.from_directory 本地索引复用"
+          ],
+          "order": 5,
+          "practice_task": "准备一个 20~50 条概念的小领域词表(手写或 CSV 转换均可),做成 Entity JSONL 后按 scripts/create_linker.py 的 main() 思路生成本地索引目录,再用 LinkerPaths.from_directory + CandidateGenerator + EntityLinker 组装出领域 linker;最后仿照 evaluation/evaluate_linker.py 写一个 mini 评估脚本,统计在你的测试 mention 上的 Top-1/Top-5 命中率。",
+          "source_files": [
+            "scripts/create_linker.py",
+            "evaluation/evaluate_linker.py",
+            "README.md",
+            "scispacy/candidate_generation.py",
+            "scispacy/linking.py"
+          ],
+          "title": "端到端实体链接实战与自定义知识库扩展",
+          "topic": "串联完整链接链路并学习扩展方式:KB 数据准备→scripts/create_linker.py 生成索引→EntityLinker 装配→evaluation/evaluate_linker.py 的 MedMention recall@k 评估;并以 README 中通过 pyobo 接入 HGNC 的例子说明如何把任意本体接进 scispaCy。"
+        }
+      ],
+      "level": "intermediate",
+      "order": 4,
+      "title": "知识库与实体链接核心"
+    },
+    {
+      "id": "u5",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l1",
+            "u2-l3"
+          ],
+          "filename": "u5-l1-data-readers-and-conversion.md",
+          "id": "u5-l1",
+          "learning_goals": [
+            "能解析 MedMention 的 title/abstract/entity 行格式并写出 process_example 的等价逻辑",
+            "理解重叠实体\"贪心保留最长且互不重叠\"的消除策略",
+            "能写出 BIO→字符级 span 的转换逻辑并与 fixtures 对拍验证"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "MedMention 解析(NamedTuple 与 process_example)",
+            "重叠消除算法(select_subset_of_overlapping_chain/remove_overlapping_entities)",
+            "read_ner_from_tsv 的 BIO 处理",
+            "cached_path 与 tar.gz 解压入口"
+          ],
+          "order": 1,
+          "practice_task": "用 tests/fixtures/med_mentions.txt 复现 process_example→med_mentions_example_iterator 的解析,输出每篇摘要的实体表;手工构造一组互相重叠的 span 调用 remove_overlapping_entities 验证贪心行为;再对 tests/fixtures/ner_test.tsv 调用 read_ner_from_tsv,确认输出符合 spaCy 的 (text, {\"entities\": [...]}) 训练格式。",
+          "source_files": [
+            "scispacy/data_util.py",
+            "tests/test_data_util.py",
+            "tests/fixtures/med_mentions.txt",
+            "tests/fixtures/ner_test.tsv"
+          ],
+          "title": "数据读取与转换:data_util",
+          "topic": "精读 data_util.py:MedMention Pubtator 格式解析(process_example/med_mentions_example_iterator)、重叠实体贪心消除算法(select_subset_of_overlapping_chain/remove_overlapping_entities)、BIO TSV 读取(read_ner_from_tsv/_handle_sentence),以及统一转换为 spaCy 训练格式的过程。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l1",
+            "u5-l1"
+          ],
+          "filename": "u5-l2-training-pipeline-project.md",
+          "id": "u5-l2",
+          "learning_goals": [
+            "能读懂 project.yml 中一个 workflow(如 small)从 download 到 package 的命令链",
+            "理解 spacy.registry 的 callbacks/readers 如何把自定义分词器与数据读取接进训练",
+            "知道 en_core_sci_sm/md/lg/scibert 与专用 NER 模型在配置层面的差异来源"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "project.yml 的 vars/commands/workflows",
+            "spacy.registry 的 callback 与 reader",
+            "base_project_code 的混合语料采样 iter_sample",
+            "configs/*.cfg 与 data/meta_*.json"
+          ],
+          "order": 2,
+          "practice_task": "通读 project.yml 的 small workflow,画出 download→convert→parser-tagger-train→evaluate→ner-train→evaluate→package 的步骤依赖图;解释 base_project_code.py 中 replace_tokenizer、parser_tagger_data、med_mentions_reader、specialized_ner_reader 各自的作用并写成中文注释;有 spaCy CLI 的环境下用 spacy project dry-run 验证步骤解析(无数据环境可只做静态分析)。",
+          "source_files": [
+            "project.yml",
+            "scispacy/base_project_code.py",
+            "configs/base_ner.cfg",
+            "configs/base_parser_tagger.cfg",
+            "data/meta_small.json"
+          ],
+          "title": "训练管线:spaCy project 工程与模型生产",
+          "topic": "讲解如何用 spaCy v3 的 project 体系训练 en_core_sci_* 与 en_ner_* 模型:project.yml 的 vars/workflows/commands 组织、configs/*.cfg 的模型结构定义、base_project_code.py 注册的 replace_tokenizer callback 与三个数据 reader,以及最终 package 打包发布环节。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u5-l1"
+          ],
+          "filename": "u5-l3-ner-evaluation.md",
+          "id": "u5-l3",
+          "learning_goals": [
+            "理解 span 级\"分类型 + untyped\"双口径的 TP/FP/FN 统计方式",
+            "能手推 precision/recall/f1 实现细节(含 1e-13 平滑项)",
+            "能独立运行 scripts/evaluate_ner.py 或仿写 mini 评估脚本"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "PerClassScorer.__call__ 统计口径",
+            "get_metric 与 _compute_metrics",
+            "train_utils.evaluate_ner 评估循环",
+            "scripts/evaluate_ner.py 命令行入口"
+          ],
+          "order": 3,
+          "practice_task": "构造一份预测 span 与 gold span(含类型与不含类型各一组,并刻意安排一个\"边界对上但类型错了\"的样例),调用 PerClassScorer 计算 per-class 与 overall/untyped 指标并与手算核对;再写一个 mini 脚本,按 evaluate_ner 的思路加载任一 NER 模型,在自带样句上输出指标 JSON。",
+          "source_files": [
+            "scispacy/per_class_scorer.py",
+            "scispacy/train_utils.py",
+            "scripts/evaluate_ner.py",
+            "tests/test_per_class_scorer.py"
+          ],
+          "title": "NER 评估体系:PerClassScorer 与 evaluate_ner",
+          "topic": "精读 per_class_scorer.py 的分类型(untyped 与 per-label)TP/FP/FN 统计与 P/R/F1 计算,train_utils.evaluate_ner 的评估循环与指标输出,以及 scripts/evaluate_ner.py 如何把模型、数据集与评估串成命令行工具。"
+        }
+      ],
+      "level": "intermediate",
+      "order": 5,
+      "title": "训练数据与模型生产管线"
+    },
+    {
+      "id": "u6",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [
+            "u4-l3"
+          ],
+          "filename": "u6-l1-file-cache.md",
+          "id": "u6-l1",
+          "learning_goals": [
+            "理解 scispacy 所有 KB/索引/数据集远程下载的统一入口 cached_path",
+            "掌握缓存文件命名(sha256+etag)与失效机制",
+            "能排查重复下载、缓存损坏、权限等常见问题"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "cached_path 分流逻辑",
+            "url_to_filename 与 filename_to_url",
+            "http_get 与 get_from_cache 的临时文件下载",
+            "SCISPACY_CACHE 与元数据 .json"
+          ],
+          "order": 1,
+          "practice_task": "把 SCISPACY_CACHE 指向一个空目录,分别用 cached_path 访问一个 URL 与一个本地文件,观察目录中生成的缓存文件与 .json 元数据;再参照 tests/test_file_cache.py 为\"本地文件不存在抛 FileNotFoundError / 非法输入抛 ValueError\"写两个断言测试,并用 filename_to_url 反查一个已缓存文件的原始 URL。",
+          "source_files": [
+            "scispacy/file_cache.py",
+            "tests/test_file_cache.py"
+          ],
+          "title": "远程数据缓存机制:file_cache",
+          "topic": "精读 file_cache.py:cached_path 对 URL/本地路径的分流、url_to_filename 的 sha256+etag 命名、\"临时文件下载再拷贝\"的防损坏策略,以及 SCISPACY_CACHE 环境变量与 .json 元数据的缓存管理;并梳理 scispacy 中所有远程资源都经由它加载这一事实。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u3-l2",
+            "u4-l4"
+          ],
+          "filename": "u6-l2-test-suite.md",
+          "id": "u6-l2",
+          "learning_goals": [
+            "能看懂 fixture 复用与 LOADED_SPACY_MODELS 避免重复加载模型的技巧",
+            "理解用小型 fixture(而非下载真实 UMLS)做确定性测试的设计思想",
+            "能按仓库现有风格为 scispacy 组件补充测试"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "conftest 的模型缓存与 fixture 设计",
+            "fixtures 最小数据构造思想",
+            "单元测试样例(abbreviation/linking)",
+            "pytest 与 flake8 配置"
+          ],
+          "order": 2,
+          "practice_task": "为 AbbreviationDetector 或 EntityLinker 新增一个测试用例(新例句或新边界条件),模仿 tests/test_abbreviation_detection.py 与 tests/test_linking.py 的结构在本地跑通 pytest;再解释 conftest.py 中 LOADED_SPACY_MODELS 的 key 设计如何让不同组件组合只加载一次模型,并把结论写成注释。",
+          "source_files": [
+            "tests/conftest.py",
+            "tests/test_abbreviation_detection.py",
+            "tests/test_linking.py",
+            "tests/custom_tests/test_all_model.py",
+            "pytest.ini"
+          ],
+          "title": "测试体系与质量保障",
+          "topic": "梳理仓库的两层测试(tests/ 单元测试与 tests/custom_tests/ 组件行为快测):conftest.py 的 get_spacy_model 模型缓存与 fixture 设计、fixtures 目录的最小化数据构造思想、pytest.ini 与 .flake8 的静态质量配置,以及 test_all_model.py 对全部发布模型的冒烟验证。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u4-l5",
+            "u5-l2"
+          ],
+          "filename": "u6-l3-architecture-and-extensions.md",
+          "id": "u6-l3",
+          "learning_goals": [
+            "能整体描述 scispacy 的分层架构与各组件的依赖方向",
+            "理解 numpy/scipy/spacy 版本约束与 float16 稀疏向量问题的因果链",
+            "能规划一个完整的二次开发方案并规避已知的兼容性坑"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "分层架构与模块依赖图",
+            "依赖版本约束及其根因(numpy/scipy/spacy)",
+            "向后兼容设计(umls_linking 与 CandidateGenerator.umls 别名)",
+            "RELEASE.md 发布流程"
+          ],
+          "order": 3,
+          "practice_task": "综合练习:选择一个小领域词表,独立走完 Entity→KnowledgeBase→create_tfidf_ann_index→EntityLinker.from_kb→挂管线→小评估的完整路径;同时梳理 pyproject.toml 中 numpy<2.0、spacy<3.9 等约束与 util.scipy_supports_sparse_float16 的关联,写一份 300 字左右的二次开发注意事项清单。",
+          "source_files": [
+            "pyproject.toml",
+            "README.md",
+            "RELEASE.md",
+            "scispacy/umls_linking.py",
+            "scispacy/version.py"
+          ],
+          "title": "架构回顾、兼容性约束与二次开发指南",
+          "topic": "收束全书:回顾 scispacy\"预处理(分词/断句)→规则抽取(缩写/上下位)→统计链接(候选生成+linker)→数据与训练\"的四层架构与模块耦合;分析 pyproject.toml 中版本约束(numpy<2.0、spacy<3.9、scipy float16 缺陷)背后的兼容性原因;给出二次开发的典型路径与 RELEASE.md 的发布流程。"
+        }
+      ],
+      "level": "advanced",
+      "order": 6,
+      "title": "工程化、测试与二次开发"
+    }
+  ]
+}

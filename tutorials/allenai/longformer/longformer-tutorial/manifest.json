@@ -1,0 +1,761 @@
+{
+  "head": "caefee668e39cacdece7dd603a0bebf24df6d8ca",
+  "project": "longformer",
+  "rationale": "longformer 仓库代码量不大（核心包不足 900 行），但概念密度极高：同时涉及稀疏注意力的数学表示（对角线/重叠分块张量技巧）、自定义 CUDA 算子（TVM 编译 + 手写 autograd）、模型手术（RoBERTa/BART 到 long 版本的转换）和生产级训练工程（pytorch-lightning、DDP/TPU、梯度检查点）。因此大纲以\"滑动窗口 + 全局注意力\"这一主轴分三层展开。入门层先让零基础读者跑通推理并建立注意力模式的直觉，不急于进入算法细节；进阶层严格沿 LongformerSelfAttention.forward 的数据流递进：掩码语义 → 对角线表示 → 边界处理 → 本地注意力主链路 → 全局注意力，再分别精读三种实现（sliding_chunks、no_overlap、TVM 核）并以等价性测试收束——把最烧脑的 _chunk/_skew 张量技巧和手写 backward 拆成独立讲义，各配一个可独立完成的小实验；专家层覆盖 LED、模型转换手术、MLM 预训练流水线、TriviaQA 与摘要两个微调工程、显存优化、测试体系与二次开发指南。所有实践任务都设计为可用小配置、随机权重在 CPU 上完成（仿照 tests/test_var_global_attn.py 的做法），不强制下载 4096 长度的预训练权重或配备 GPU；讲义之间用 depends_on 显式声明依赖，便于按需跳读与复习。",
+  "units": [
+    {
+      "id": "u1",
+      "level": "beginner",
+      "order": 1,
+      "title": "入门：认识 Longformer 并把它跑起来",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [],
+          "filename": "u1-l1-project-overview.md",
+          "id": "u1-l1",
+          "learning_goals": [
+            "说出 Longformer 与 LED 分别是什么、解决什么问题",
+            "了解项目的依赖生态（transformers 分叉、pytorch-lightning 分叉、TVM 运行时）",
+            "知道 longformer 包导出了哪些核心类"
+          ],
+          "level": "beginner",
+          "minimal_modules": [
+            "项目定位与论文背景",
+            "依赖与环境（transformers/pytorch-lightning 分叉、torch>=1.6）",
+            "longformer 包的导出接口"
+          ],
+          "order": 1,
+          "practice_task": "阅读 README.md 与 requirements.txt，列出 longformer/__init__.py 导出的核心类（Longformer、LongformerConfig、LongformerForMaskedLM、LongformerEncoderDecoderForConditionalGeneration 等）和 4 种 attention_mode，各用一句话说明用途；并回答：为什么 requirements.txt 指向 ibeltagy 的 transformers/pytorch-lightning 分叉而不是官方发布版。",
+          "source_files": [
+            "README.md",
+            "setup.py",
+            "requirements.txt",
+            "longformer/__init__.py"
+          ],
+          "title": "Longformer 项目总览：它是什么、为什么存在",
+          "topic": "介绍 Longformer 与 LongformerEncoderDecoder(LED) 的定位：面向长文档的预训练 Transformer；梳理项目依赖（transformers/pytorch-lightning 分叉、TVM 运行时）与 longformer 包导出的核心类。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l1"
+          ],
+          "filename": "u1-l2-attention-design.md",
+          "id": "u1-l2",
+          "learning_goals": [
+            "理解 n² 自注意力在长文档上的内存与计算瓶颈",
+            "掌握滑动窗口注意力（每侧 w 个 token）的稀疏模式",
+            "理解全局注意力 token 的双向全连接角色",
+            "知道 dilation 与 autoregressive 两个进阶参数的含义"
+          ],
+          "level": "beginner",
+          "minimal_modules": [
+            "n² 注意力的复杂度瓶颈",
+            "滑动窗口注意力（每侧 w）",
+            "全局注意力（少量 token 看全序列）",
+            "dilation 与 autoregressive（仅 TVM 模式支持）"
+          ],
+          "order": 2,
+          "practice_task": "用 numpy 生成 seqlen=10、单侧窗口 w=2 的注意力连接矩阵（可 attend 为 1，否则 0），再把位置 3 设为全局 token 后更新该矩阵；统计两种情况下的非零比例，并与完整 n² 注意力的非零比例对比，用文字总结 Longformer 的省算力原理。",
+          "source_files": [
+            "README.md",
+            "longformer/longformer.py"
+          ],
+          "title": "长文档注意力问题与滑动窗口 + 全局注意力的设计思想",
+          "topic": "讲解标准 n² 自注意力在长文档上的计算与显存瓶颈，以及 Longformer 的核心设计：每侧 w 个 token 的滑动窗口注意力加上少量全局注意力 token；顺带引入 dilation 与 autoregressive 两个进阶参数。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l1"
+          ],
+          "filename": "u1-l3-repo-structure.md",
+          "id": "u1-l3",
+          "learning_goals": [
+            "说出 longformer/、scripts/、tests/、tvm/ 四个目录的职责",
+            "理清核心源码文件之间的导入依赖",
+            "知道 setup.py 打包了哪些内容（含预编译 .so 算子）"
+          ],
+          "level": "beginner",
+          "minimal_modules": [
+            "longformer/ 核心包与 lib/ 预编译算子",
+            "scripts/ 训练与转换脚本",
+            "tests/ 测试",
+            "tvm/ 精简运行时"
+          ],
+          "order": 3,
+          "practice_task": "通读 setup.py 以及各文件的 import 语句，画出模块依赖图：longformer.py 依赖 sliding_chunks.py 与 diagonaled_mm_tvm.py、longformer_encoder_decoder.py 依赖 longformer.py；在图上标注 tests/ 与 scripts/ 下的脚本分别引用了哪些核心模块，并注明 lib/*.so 与 tvm/*.so 在安装后会被打包到哪些位置。",
+          "source_files": [
+            "README.md",
+            "setup.py",
+            "longformer/__init__.py",
+            "scripts/cheatsheet.txt"
+          ],
+          "title": "仓库结构导航：目录、入口与模块依赖",
+          "topic": "带读者通读仓库目录：核心包 longformer/、训练脚本 scripts/、测试 tests/、TVM 运行时 tvm/ 与预编译算子 lib/，理清文件之间的导入依赖，建立后续阅读的地图。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l1",
+            "u1-l2"
+          ],
+          "filename": "u1-l4-first-inference-run.md",
+          "id": "u1-l4",
+          "learning_goals": [
+            "能独立运行 README 中的 Longformer 推理示例",
+            "理解 attention_mask 取值 0/1/2 的任务语义",
+            "明白 pad_to_window_size 为什么必要",
+            "知道模型输出的组成"
+          ],
+          "level": "beginner",
+          "minimal_modules": [
+            "加载 LongformerConfig 与模型",
+            "RobertaTokenizer 编码长文本",
+            "attention_mask 的 0/1/2",
+            "pad_to_window_size",
+            "模型前向与输出"
+          ],
+          "order": 4,
+          "practice_task": "在 CPU 上复现 README 示例（attention_mode='sliding_chunks'）：若无预训练权重，则仿照 tests/test_var_global_attn.py 用小 LongformerConfig 直接实例化模型；分别把 attention_mask 设为全 1、含若干全局 token（值为 2）、含被屏蔽 token（值为 0）三种情况运行前向，打印输出形状并对结果差异做简要记录。",
+          "source_files": [
+            "README.md",
+            "tests/test_readme.py",
+            "longformer/sliding_chunks.py",
+            "longformer/longformer.py"
+          ],
+          "title": "第一次推理：逐行跑通 README 示例",
+          "topic": "逐行解读 README 的推理示例：加载 LongformerConfig 与模型、用 RobertaTokenizer 编码长文本、构造 0/1/2 三值 attention_mask、pad_to_window_size 对齐窗口长度，并理解前向输出的含义。"
+        }
+      ]
+    },
+    {
+      "id": "u2",
+      "level": "intermediate",
+      "order": 2,
+      "title": "进阶：精读滑动窗口注意力的三种实现",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l2",
+            "u1-l3"
+          ],
+          "filename": "u2-l1-config-and-attention-modes.md",
+          "id": "u2-l1",
+          "learning_goals": [
+            "掌握 LongformerConfig 新增四个字段的类型约定与含义",
+            "分清四种 attention_mode 的实现位置与各自限制",
+            "理解 attention_window/attention_dilation 为什么是 per-layer 列表"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "LongformerConfig 的参数与断言",
+            "attention_mode 四种取值",
+            "各模式的限制（sliding_chunks 不支持 dilation/自回归）"
+          ],
+          "order": 1,
+          "practice_task": "构造 hidden_size=60、num_attention_heads=3、attention_window=[256]、attention_dilation=[1] 的 LongformerConfig，实例化 layer_id=0 的 LongformerSelfAttention，打印 named_parameters，数一数有几组 qkv 投影并解释 query_global/key_global/value_global 这组的用途；再故意把 attention_dilation 设为 2，观察 sliding_chunks 模式下的断言报错。",
+          "source_files": [
+            "longformer/longformer.py",
+            "longformer/longformer_encoder_decoder.py",
+            "longformer/__init__.py"
+          ],
+          "title": "LongformerConfig：窗口、膨胀与四种 attention_mode",
+          "topic": "精读 LongformerConfig：在 RobertaConfig 基础上新增的 attention_window、attention_dilation、autoregressive、attention_mode 四个字段，以及 n2/tvm/sliding_chunks/sliding_chunks_no_overlap 四种模式的适用范围与限制。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l1"
+          ],
+          "filename": "u2-l2-roberta-grafting.md",
+          "id": "u2-l2",
+          "learning_goals": [
+            "理解继承 RobertaModel/RobertaForMaskedLM 带来的代码复用",
+            "掌握逐层替换 attention.self 的实现手法",
+            "理解 n2 模式作为对照与调试回退的价值"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "Longformer 与 LongformerForMaskedLM 的类结构",
+            "encoder.layer 逐层替换",
+            "n2 模式回退为普通注意力"
+          ],
+          "order": 2,
+          "practice_task": "实例化一个 num_hidden_layers=2 的小 LongformerConfig，先以 attention_mode='sliding_chunks' 创建 Longformer，遍历 encoder.layer 打印每层 attention.self 的类型；再以 'n2' 创建对比；最后写下你的分析：from_pretrained 加载 RoBERTa 权重时，多出来的全局投影参数会怎样初始化。",
+          "source_files": [
+            "longformer/longformer.py",
+            "longformer/__init__.py"
+          ],
+          "title": "模型嫁接：Longformer 如何继承并改造 RoBERTa",
+          "topic": "分析 Longformer 与 LongformerForMaskedLM 的类结构：继承 RobertaModel 后在 __init__ 中逐层把 BertSelfAttention 替换成 LongformerSelfAttention，n2 模式则原样保留作为对照。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l4",
+            "u2-l2"
+          ],
+          "filename": "u2-l3-attention-mask-semantics.md",
+          "id": "u2-l3",
+          "learning_goals": [
+            "知道 attention_mask 在 RobertaModel 内部被扩展为 (bsz,1,1,seqlen) 并从 0/1/2 变换为负/0/正",
+            "掌握 key_padding_mask、extra_attention_mask、remove_from_windowed_attention_mask 三个派生掩码的推导与作用",
+            "理解无 attention_mask 时的默认全本地注意力行为"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "BertModel 中 0/1/2 → 负/0/正 的扩展掩码",
+            "三个派生掩码的推导代码",
+            "无掩码时的默认行为"
+          ],
+          "order": 3,
+          "practice_task": "构造 bsz=2、seqlen=16、含 0/1/2 三种取值的 attention_mask，先手工写出 key_padding_mask、extra_attention_mask、remove_from_windowed_attention_mask 三个张量，再用 forward 开头同样的代码（squeeze 与比较运算）复现验证；额外回答：为什么 remove_from_windowed_attention_mask 是 attention_mask != 0 而不是 attention_mask < 0。",
+          "source_files": [
+            "longformer/longformer.py",
+            "tests/test_var_global_attn.py"
+          ],
+          "title": "注意力掩码语义：从 0/1/2 到三个派生掩码",
+          "topic": "讲清 attention_mask 的两套语义：用户侧 0/1/2（无/本地/全局）与模型内部负/0/正的扩展掩码，以及 forward 开头推导出的 key_padding、extra_attention、remove_from_windowed 三个掩码各自的作用。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l3"
+          ],
+          "filename": "u2-l4-diagonal-representation.md",
+          "id": "u2-l4",
+          "learning_goals": [
+            "理解 (bsz, seqlen, heads, 2w+1) 对角线布局与完整注意力矩阵的对应关系",
+            "掌握 diagonaled_mm 三种调用模式的输入输出形状约定",
+            "知道 is_t1_diagonaled 与 padding 参数在 qk/pv/反向场景的用法"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "对角线存储布局（2w+1 列）",
+            "t1×t2 的三种模式",
+            "形状断言与输出张量分配",
+            "padding 参数与 softmax 场景"
+          ],
+          "order": 4,
+          "practice_task": "取 seqlen=8、w=1、单头的小随机 q/k，调用 sliding_chunks_matmul_qk 得到 (8,3) 的得分张量，写代码把每一列填回 (8,8) 的稠密注意力矩阵，验证第 j 列对应对角线偏移 j-1；再对照 _diagonaled_mm 中的形状断言，说明 t3d3 参数如何区分",
+          "title": "对角线表示法：稀疏注意力如何存进 (seqlen, 2w+1)",
+          "topic": "解释稀疏窗口注意力的紧凑存储：把每个 token 的 2w+1 个邻居写成一列，得到 (bsz, seqlen, heads, 2w+1) 的对角线张量；梳理 diagonaled_mm 三种调用模式（qk 得分、pv 加权、反向梯度）的形状约定。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l4"
+          ],
+          "filename": "u2-l5-mask-invalid-locations.md",
+          "id": "u2-l5",
+          "learning_goals": [
+            "理解序列首尾 token 的窗口越界问题",
+            "读懂 _get_invalid_locations_mask_fixed_dilation 逐对角线构造掩码的方式",
+            "理解 lru_cache 按 (w, d, autoregressive, device) 缓存的设计与 int/tensor 两种 d 的分支"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "逐对角线的越界掩码构造",
+            "lru_cache 缓存",
+            "beginning/ending 两段掩码的应用"
+          ],
+          "order": 5,
+          "practice_task": "调用 _get_invalid_locations_mask(w=4, d=1, autoregressive=False, device='cpu')，打印 affected_seq_len 与两个掩码张量，把 beginning_mask 逐行画成网格图；再以 autoregressive=True 调用一次，解释 ending_mask 变成 None 的原因；最后回答：为什么受影响的序列长度是 w*d。",
+          "source_files": [
+            "longformer/diagonaled_mm_tvm.py",
+            "longformer/sliding_chunks.py"
+          ],
+          "title": "mask_invalid_locations：首尾越界位置的 -inf 处理",
+          "topic": "分析序列首尾 token 窗口越界的问题与解法：_get_invalid_locations_mask 预生成对角线掩码并用 lru_cache 缓存，mask_invalid_locations 把越界位置的注意力分数填成 -inf，保证 softmax 数值正确。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l4",
+            "u2-l5"
+          ],
+          "filename": "u2-l6-local-attention-forward.md",
+          "id": "u2-l6",
+          "learning_goals": [
+            "掌握 forward 从 hidden_states 到 context_layer 的完整张量流水线",
+            "理解 q /= sqrt(head_dim) 与 fp32 softmax 的数值稳定性处理",
+            "理解 padding 掩码经一次窗口乘法生成 d_mask 的 -inf 叠加技巧",
+            "知道 transpose(0,1) 带来的 (seq_len, bsz, dim) 中间布局"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "q/k/v 投影与 transpose(0,1) 约定",
+            "按模式分派的 qk 窗口乘法",
+            "remove_from_windowed 掩码生成 d_mask 的技巧",
+            "fp32 softmax 与 dropout",
+            "pv 乘法与输出 reshape"
+          ],
+          "order": 6,
+          "practice_task": "仿照 tests/test_var_global_attn.py 构造纯本地注意力的输入（attention_mask=None 或全 0），用小配置实例化 LongformerSelfAttention 并前向；把每一步的张量 shape 记录成表格，并用 torch.autograd.grad 验证整条链路可微，最后在笔记里解释 hidden_states.transpose(0,1) 的目的。",
+          "source_files": [
+            "longformer/longformer.py",
+            "longformer/sliding_chunks.py",
+            "tests/test_var_global_attn.py"
+          ],
+          "title": "本地注意力主链路：LongformerSelfAttention.forward 上半场",
+          "topic": "跟着张量形状走完 forward 的本地注意力部分：qkv 投影与分头、按 attention_mode 分派窗口乘法、padding 掩码经窗口乘法生成 d_mask、fp32 softmax 与 dropout、pv 乘法与输出 reshape。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l6"
+          ],
+          "filename": "u2-l7-global-attention.md",
+          "id": "u2-l7",
+          "learning_goals": [
+            "理解全局 token 的 k/v 被收集并拼接到窗口注意力末尾的 concat 设计",
+            "掌握变长全局 token 的三重选择掩码 padding 技巧",
+            "理解为何用独立的全局投影对全局 token 重算 n² 注意力并覆写输出"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "selected_k/v 的收集与 padding",
+            "einsum 全局得分与 concat",
+            "全局 qkv 的 n² 重算与覆写",
+            "output_attentions 时只返回全局概率"
+          ],
+          "order": 7,
+          "practice_task": "运行 tests/test_var_global_attn.py；再写脚本构造含变长全局 token 的 batch（如第 1 行 10 个、第 2 行 0 个、第 3 行 4 个全局 token），分别整批前向与逐样本前向，断言输出 allclose；用注释解释 selection_padding_mask 系列张量如何支持变长情形，以及为什么用 matmul 而不是 einsum 计算 selected_attn。",
+          "source_files": [
+            "longformer/longformer.py",
+            "tests/test_var_global_attn.py"
+          ],
+          "title": "全局注意力：变长全局 token 的收集、拼接与 n² 重算",
+          "topic": "拆解全局注意力的实现：把全局 token 的 k/v 收集并 padding 成定长张量拼进窗口注意力，再用独立的全局投影对这些 token 重算一遍 n² 注意力并覆写输出；重点是支持 batch 内全局 token 数量可变的三重选择掩码。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l4",
+            "u2-l6"
+          ],
+          "filename": "u2-l8-sliding-chunks-implementation.md",
+          "id": "u2-l8",
+          "learning_goals": [
+            "掌握 _chunk 用 as_strided 构造重叠分块（大小 2w、重叠 w）的方法",
+            "理解 _skew/_skew2 在列与对角线之间的双向转换",
+            "读懂 qk 与 pv 两条路径的分块-拼装流程",
+            "知道 pad_to_window_size 保证 seqlen 整除 2w 的配套要求"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "_chunk 的重叠分块",
+            "_skew 与 _skew2",
+            "matmul_qk 的分块拼装",
+            "matmul_pv 的补零与分块",
+            "pad_to_window_size"
+          ],
+          "order": 8,
+          "practice_task": "用 w=4、seqlen=16 的随机张量跟踪 _chunk 前后的 size/stride/storage().data_ptr()，再单步观察 _skew2 的输入输出形状；最后解释：为什么 matmul_qk 断言 seqlen % (2w) == 0，而 matmul_pv 里要给 v 在序列前后各补 w 个 padding。",
+          "source_files": [
+            "longformer/sliding_chunks.py"
+          ],
+          "title": "sliding_chunks：_chunk/_skew 与重叠分块的纯 PyTorch 实现",
+          "topic": "精读纯 PyTorch 的 sliding_chunks 实现：_chunk 用 as_strided 构造大小 2w、重叠 w 的分块，_skew/_skew2 在对角线与列之间转换，einsum 完成批量窗口乘法，pad_to_window_size 保证序列长度整除。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l8"
+          ],
+          "filename": "u2-l9-no-overlap-variant.md",
+          "id": "u2-l9",
+          "learning_goals": [
+            "理解不重叠分块 + 三块堆叠得到的 3w 非对称窗口模式",
+            "掌握与 sliding_chunks 的窗口换算（w' = 2w/3）",
+            "了解该实现提速约 30%、显存约 95% 的取舍与边界窗口不对称的代价"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "chunk_k_expanded 的三块堆叠",
+            "qk 与 pv 的 einsum",
+            "窗口换算与性能注释"
+          ],
+          "order": 9,
+          "practice_task": "取 seqlen=24，分别用 sliding_chunks(w=6) 与 no_overlap(w=4) 计算同一随机 q/k 的注意力得分，比较输出最后一维宽度（13 vs 12）与两者耗时；再写出两者在序列中间与首尾 token 上的窗口覆盖差异，解释注释里",
+          "title": "sliding_chunks_no_overlap：更快的非对称窗口变体",
+          "topic": "对比 no_overlap 变体：把序列切成不重叠的 w 块，每个 token 只和自身块与左右邻块做注意力（窗口宽度 3w），速度更快但窗口不对称；讲解它与 sliding_chunks 的参数换算关系。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l4",
+            "u2-l5"
+          ],
+          "filename": "u2-l10-diagonaled-mm-autograd.md",
+          "id": "u2-l10",
+          "learning_goals": [
+            "掌握 torch.autograd.Function 手写前向/反向的契约（save_for_backward 与返回 None 梯度）",
+            "理解 backward 三个分支如何复用同一种对角线乘法推导 grad_t1/grad_t2",
+            "理解 _prepare_tensors 修复 PyTorch batch=1 时 stride 信息不一致的原因"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "autograd.Function 的 forward/backward 契约",
+            "backward 三个分支的对角线推导",
+            "_prepare_tensors 的 stride 修复",
+            "min_seq_len 限制"
+          ],
+          "order": 10,
+          "practice_task": "取小张量（seqlen≥16）对 diagonaled_mm 的输出求 autograd.grad，与直接调用 _diagonaled_mm 三个分支得到的梯度对比数值；再复现 _prepare_tensors 注释中的 stride 实验代码，说明什么条件下 PyTorch 会给出不一致的 stride 以及为什么 TVM 对此敏感。",
+          "source_files": [
+            "longformer/diagonaled_mm_tvm.py"
+          ],
+          "title": "DiagonaledMM：手写 autograd.Function 的前向与反向",
+          "topic": "分析 DiagonaledMM 这个手写的 torch.autograd.Function：forward 保存输入供 backward 使用，backward 用三种调用模式推导 grad_t1/grad_t2，_prepare_tensors 修复 PyTorch 在 batch=1 时 stride 信息不一致的问题。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l10"
+          ],
+          "filename": "u2-l11-tvm-kernel-compile-load.md",
+          "id": "u2-l11",
+          "learning_goals": [
+            "读懂 tvm.compute 描述对角线乘法的算法与三个 if_then_else 分支",
+            "理解 schedule 的 split/bind/rfactor 如何映射到 GPU 线程结构",
+            "掌握 .so 产物的查找/保存路径与 dlpack.to_pytorch_func 的互操作流程",
+            "了解仓库内置 tvm/ 精简运行时与 tvm_docker 编译环境"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "tvm.compute 算法与 if_then_else 分支",
+            "schedule 的线程绑定与 rfactor",
+            "_load/_save_compiled_function 的路径查找",
+            "dlpack 与 PyTorch 互操作"
+          ],
+          "order": 11,
+          "practice_task": "阅读 _compile_function，画出 blockIdx.x/y 与 threadIdx.x/y/z 分别绑定到输出张量 (b,n,h,t3d3) 的哪个维度；再梳理 _load_compiled_function 的 5 个候选路径并说明 function_dict 字典的复用逻辑；有 GPU 的读者按 scripts/cheatsheet.txt 用 tvm_docker 镜像重新编译一次 float32 核并观察 longformer/lib/ 下的产物变化。",
+          "source_files": [
+            "longformer/diagonaled_mm_tvm.py",
+            "scripts/cheatsheet.txt",
+            "tvm_docker",
+            "tvm/module.py",
+            "tvm/contrib/dlpack.py"
+          ],
+          "title": "TVM CUDA 核：从 compute/schedule 到 .so 加载",
+          "topic": "讲解 TVM CUDA 核的生成与部署：tvm.compute 描述对角线乘法、schedule 做线程绑定与 rfactor、tvm.build 生成 .so；运行时按候选路径加载预编译产物，并通过 dlpack 包装成 PyTorch 可调用函数。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l8",
+            "u2-l10"
+          ],
+          "filename": "u2-l12-implementations-equivalence.md",
+          "id": "u2-l12",
+          "learning_goals": [
+            "读懂 test_sliding_chunks 的固定种子随机对比与计时方法",
+            "理解等价性断言同时覆盖前向与 backward 的意义",
+            "了解两种实现数值差异（atol=1e-4）与性能差异的来源"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "随机数据 + allclose 的等价断言",
+            "前向与 backward 全链路对比",
+            "计时与加速比统计"
+          ],
+          "order": 12,
+          "practice_task": "写一个 CPU 版等价测试：用稠密 (bsz,heads,seqlen,seqlen) 注意力（窗口外填 -inf）作为基准，验证 sliding_chunks_matmul_qk + softmax + sliding_chunks_matmul_pv 的输出与稠密实现 allclose；随机多组 w 与形状跑 10 次，统计通过率并解释 attn_probs 用 fp32 计算的原因。",
+          "source_files": [
+            "tests/test_sliding_chunks.py",
+            "longformer/sliding_chunks.py",
+            "longformer/diagonaled_mm_tvm.py"
+          ],
+          "title": "等价性与基准：三种实现的测试对照",
+          "topic": "以 tests/test_sliding_chunks.py 为线索，验证 tvm 与 sliding_chunks 两种实现在随机输入上前向与反向都 allclose，并统计两者的耗时与加速比，理解数值精度与性能差异的来源。"
+        }
+      ]
+    },
+    {
+      "id": "u3",
+      "level": "advanced",
+      "order": 3,
+      "title": "专家：LED、预训练、微调与二次开发",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l2",
+            "u2-l7"
+          ],
+          "filename": "u3-l1-led-encoder-decoder.md",
+          "id": "u3-l1",
+          "learning_goals": [
+            "理解 LED = BART 换 Longformer encoder 的动机与结构",
+            "掌握 LongformerSelfAttentionForBart 适配器做的布局与掩码转换",
+            "理解 decoder 保持 BART 原注意力（因果结构）的原因"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "LongformerEncoderDecoderConfig（含 gradient_checkpointing）",
+            "LongformerSelfAttentionForBart 的布局与掩码适配",
+            "decoder 保持不变的原因"
+          ],
+          "order": 1,
+          "practice_task": "构造 encoder_layers=2、d_model=60、attention_window=[16]*2 的小 LongformerEncoderDecoderConfig，实例化 LongformerEncoderDecoderForConditionalGeneration 并遍历检查 encoder/decoder 各层的注意力类型；再手动调用 LongformerSelfAttentionForBart.forward，打印 transpose 前后的形状与 key_padding_mask 乘 -1 之后的结果，验证它把 BART 的约定翻译成了 Longformer 的三值掩码。",
+          "source_files": [
+            "longformer/longformer_encoder_decoder.py",
+            "longformer/longformer.py",
+            "longformer/__init__.py"
+          ],
+          "title": "LED：把 Longformer 编码器装进 BART",
+          "topic": "分析 LED 的构造：LongformerEncoderDecoderForConditionalGeneration 继承 BART，只替换 encoder 各层的 self_attn；LongformerSelfAttentionForBart 适配器负责 (tgt_len,bsz,dim) 到 (bsz,seqlen,dim) 的布局转换与掩码乘 -1。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l2",
+            "u3-l1"
+          ],
+          "filename": "u3-l2-model-conversion.md",
+          "id": "u3-l2",
+          "learning_goals": [
+            "掌握位置嵌入扩容与循环复制初始化的手术步骤",
+            "理解原投影搬运给本地路径、deepcopy 生成全局投影的区别",
+            "理解 MLM 训练后 copy_proj_layers 复制全局投影的必要性",
+            "了解 BART 的 encoder/decoder 位置嵌入差异化处理（max_encoder_position_embeddings）"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "位置嵌入矩阵扩容与循环复制初始化",
+            "self_attn 替换与权重搬运",
+            "copy_proj_layers 复制全局投影",
+            "BART encoder/decoder 位置嵌入的差异化处理"
+          ],
+          "order": 3,
+          "practice_task": "运行或改写 scripts/convert_bart_to_longformerencoderdecoder.py，用 --max_pos 1024 --attention_window 128 生成一个 mini LED（或对照 notebook 的 RoBERTa 版本流程），加载产物检查 encoder.embed_positions.weight 的形状，并验证新增位置段的嵌入是原始嵌入的循环复制；再解释为什么 BART 转换里 decoder 的位置嵌入保持不动。",
+          "source_files": [
+            "scripts/convert_model_to_long.ipynb",
+            "scripts/convert_bart_to_longformerencoderdecoder.py",
+            "longformer/longformer_encoder_decoder.py"
+          ],
+          "title": "模型手术：RoBERTa/BART 到 long 版本的转换流程",
+          "topic": "对照 convert_model_to_long.ipynb 与 convert_bart_to_longformerencoderdecoder.py，讲清"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u3-l2"
+          ],
+          "filename": "u3-l3-mlm-pretraining-pipeline.md",
+          "id": "u3-l3",
+          "learning_goals": [
+            "理解 raw_text_to_mmap 的分片-合并预处理设计（FULL-SENTENCES 设置）",
+            "掌握 MMapTextDataset 惰性打开 memmap 与拼接 <s>/</s> 的实现",
+            "读懂 Pretrainer 的训练循环、优化器参数分组与 warmup 调度",
+            "了解 DDP/TPU 分支与 TPU 上权重重绑定的坑"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "raw_text_to_mmap 分片预处理",
+            "MMapTextDataset 惰性 memmap 读取",
+            "DataCollatorForLanguageModeling 与 Pretrainer",
+            "TPU 分支与权重重绑定"
+          ],
+          "order": 3,
+          "practice_task": "准备一个小 txt 语料，按 raw_text_to_mmap 的两步流程（分片写 shard 再合并成 train.bin/val.bin）生成缓存，构造 MMapTextDataset 检查 __getitem__ 返回的长度与首尾特殊 token 是否正确；再解释为什么 memmap 要推迟到第一次 __getitem__ 才打开（提示：Python<3.8 DDP 子进程 pickle 4GB 限制）。",
+          "source_files": [
+            "scripts/pretrain.py",
+            "scripts/test_tpu.py",
+            "requirements.txt"
+          ],
+          "title": "MLM 预训练流水线：memmap 数据与 Pretrainer",
+          "topic": "精读 scripts/pretrain.py：raw_text_to_mmap 把语料分片成 np.memmap、MMapTextDataset 惰性打开并拼接特殊 token、Pretrainer 用 HF 的 DataCollatorForLanguageModeling 做 MLM 训练，并处理 DDP/TPU 分支与权重重绑定。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l4",
+            "u2-l7"
+          ],
+          "filename": "u3-l4-triviaqa-data-and-loss.md",
+          "id": "u3-l4",
+          "learning_goals": [
+            "掌握 TriviaQADataset 把长文档切成 4096 token 样本的滑窗与答案 span 映射逻辑",
+            "理解 forward 中把问题 token 设为全局注意力、其余为本地注意力的策略",
+            "读懂 or_softmax_cross_entropy_loss 用 logsumexp 支持一个文档多个答案的设计",
+            "了解 TriviaQA 数据先转 SQuAD 格式的预处理约定"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "one_example_to_tensors 的分词与滑窗",
+            "问题 token 的全局注意力设置",
+            "or_softmax 多答案损失",
+            "collate_one_doc_and_lists"
+          ],
+          "order": 4,
+          "practice_task": "构造一个迷你样例（短文档、一个问题、两个不同答案），调用或仿写 one_example_to_tensors 检查答案 span 的 token 下标映射是否正确；再独立实现 or_softmax_cross_entropy_loss_one_doc，与普通 CrossEntropyLoss 在单答案输入上对比数值，并解释多答案时两者为何不同（提示：分子是多个候选答案 logit 的 logsumexp）。",
+          "source_files": [
+            "scripts/triviaqa.py",
+            "scripts/cheatsheet.txt",
+            "scripts/triviaqa_utils/convert_to_squad_format.py"
+          ],
+          "title": "TriviaQA 微调（上）：数据切片、全局问题与 or-softmax 损失",
+          "topic": "聚焦 triviaqa.py 的数据与损失：把 SQuAD 格式 JSON 切成 4096 token 样本、doc_stride 滑窗与答案 span 映射，forward 中把问题 token 设为全局注意力，并用 or-softmax 损失支持一个文档多个答案。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u3-l4"
+          ],
+          "filename": "u3-l5-triviaqa-training-engineering.md",
+          "id": "u3-l5",
+          "learning_goals": [
+            "掌握 LightningModule 各钩子（training_step/validation_step/validation_end/configure_optimizers）在 triviaqa.py 中的职责",
+            "理解 DDP 下 sync_list_across_gpus 用 all_gather 同步 qid 与 F1/EM 的原因",
+            "读懂 decode 的 topk + 长度约束答案抽取",
+            "理解 validation_end 按问题去重保留最高分后调用官方评测的流程"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "LightningModule 各钩子职责",
+            "all_gather 同步与列表收集",
+            "decode 的 topk 与过滤",
+            "多文档去重与官方指标"
+          ],
+          "order": 5,
+          "practice_task": "为 TriviaQA.decode 写一个单元测试：固定 input_ids（含问题与文档）、start_logits/end_logits 与 n_best_size/max_answer_length，断言输出的答案文本与分数；再写一段说明，回答为什么同一个 qid 出现多条预测时要保留 answer_score 最高的那条，以及为什么指标同步不能只在一张卡上算。",
+          "source_files": [
+            "scripts/triviaqa.py",
+            "scripts/triviaqa_utils/evaluation_utils.py"
+          ],
+          "title": "TriviaQA 微调（下）：Lightning 工程与 DDP 指标同步",
+          "topic": "聚焦 triviaqa.py 的训练工程：LightningModule 各钩子的分工、DDP 下 all_gather 同步 qid 与 F1/EM 指标、decode 用 topk+长度约束抽取答案、validation_end 按问题去重后交给官方评测脚本。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u3-l1",
+            "u2-l7"
+          ],
+          "filename": "u3-l6-summarization-finetuning.md",
+          "id": "u3-l6",
+          "learning_goals": [
+            "掌握 Summarizer._prepare_input 的完整链路（pad 掩码、<s> 全局注意力、按模式选择 padding 模数）",
+            "理解 label_smoothed_nll_loss 的 nll/smooth 两项加权",
+            "了解 ROUGE 评测与训练脚本里 resume 的用法"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "SummarizationDataset 与 collate_fn",
+            "_prepare_input 的全局注意力与窗口填充",
+            "label_smoothed_nll_loss",
+            "ROUGE 评测"
+          ],
+          "order": 6,
+          "practice_task": "构造一个 5 条样本的 toy 摘要数据集（短文→标题），仿照 mem_profiler.py 从零构建小 LED，跑通 Summarizer.forward 得到损失；再对比 label_smoothing=0 与 0.1 的损失差异并解释；最后说明 _prepare_input 中 attention_mask[:, 0] = 2 这行对梯度检查点为何重要。",
+          "source_files": [
+            "scripts/summarization.py",
+            "longformer/longformer_encoder_decoder.py",
+            "longformer/sliding_chunks.py"
+          ],
+          "title": "LED 摘要微调：summarization.py 全链路",
+          "topic": "走通 summarization.py：用 nlp 库加载数据、Summarizer._prepare_input 处理 pad 掩码、<s> 全局注意力与窗口填充、label_smoothed_nll_loss 平滑损失，并用 ROUGE 评估生成质量。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l6",
+            "u3-l6"
+          ],
+          "filename": "u3-l7-memory-optimization.md",
+          "id": "u3-l7",
+          "learning_goals": [
+            "掌握 gradient_checkpointing、fp16/AMP、no_overlap 三种显存手段的开启位置与原理",
+            "理解 tvm 模式前向强制 float32 而 sliding_chunks 原生支持 fp16 的差别",
+            "学会用 mem_profiler.py 的方式测量峰值显存",
+            "理解 cheatsheet 里 16K 输入训练参数（grad_accum、grad_ckpt）的组合逻辑"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "梯度检查点的开启方式",
+            "fp16/AMP 与 tvm 的 float32 限制",
+            "MemoryProfiler 的测量方法",
+            "no_overlap 的速度/显存取舍"
+          ],
+          "order": 7,
+          "practice_task": "参考 scripts/mem_profiler.py 写一个测量脚本：在 GPU 上测量不同 seqlen（1024/2048/4096）与 grad_ckpt 开/关组合下前向+反向的峰值显存并记录成表；没有 GPU 时改为统计 forward 中每个中间张量的形状并估算激活显存的理论值；最后结合 README 说明梯度检查点大约能省多少显存。",
+          "source_files": [
+            "scripts/mem_profiler.py",
+            "scripts/summarization.py",
+            "README.md",
+            "scripts/cheatsheet.txt"
+          ],
+          "title": "长序列显存优化：梯度检查点、fp16 与实测方法",
+          "topic": "汇总长序列训练的显存手段：gradient_checkpointing 的开启位置与原理、fp16/混合精度与 tvm 模式强制 float32 的关系、no_overlap 的速度显存取舍，并用 mem_profiler.py 学会实测峰值显存。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l7",
+            "u2-l12"
+          ],
+          "filename": "u3-l8-test-suite.md",
+          "id": "u3-l8",
+          "learning_goals": [
+            "说出四个测试各自守护的不变量（示例可用性、端到端数值、批一致性、实现等价）",
+            "掌握固定期望输出与批处理一致性两种测试写法",
+            "能在本地运行 CPU 可执行的测试并仿写新测试"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "每个测试的守护目标",
+            "固定种子与期望输出",
+            "批一致性测试的写法"
+          ],
+          "order": 8,
+          "practice_task": "运行 tests/test_var_global_attn.py 并阅读其余三个测试的断言；仿照 test_sliding_chunks 的对照思路，为 sliding_chunks_no_overlap 写一个稠密基准测试（每个 token attend 自身块与左右邻块）并验证 allclose；最后在笔记里解释 test_integration 为什么敢用一个固定数值 76193.671875 做断言。",
+          "source_files": [
+            "tests/test_readme.py",
+            "tests/test_integration.py",
+            "tests/test_var_global_attn.py",
+            "tests/test_sliding_chunks.py"
+          ],
+          "title": "测试体系：四个测试守护的不变量",
+          "topic": "盘点 tests/ 四个测试各自守护的不变量：README 示例可用性、端到端期望输出、变长全局注意力的批一致性、两种窗口实现的数值等价；学会在本地运行与仿写。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l8",
+            "u2-l10",
+            "u3-l2"
+          ],
+          "filename": "u3-l9-extensions-and-second-dev.md",
+          "id": "u3-l9",
+          "learning_goals": [
+            "梳理仓库全部扩展点（更换骨干、新增 attention_mode、设计全局注意力放置策略、接入自有数据）",
+            "建立 n2/tvm/sliding_chunks/no_overlap 四种实现的取舍矩阵（速度/显存/硬件/精度/功能）",
+            "能为新任务设计一条最小改造路径并了解已知局限"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "扩展点清单（模式/骨干/全局注意力策略）",
+            "实现的取舍矩阵",
+            "已知问题与后续方向"
+          ],
+          "order": 9,
+          "practice_task": "综合实践：为长文本分类任务写一个最小示例——按转换流程（或直接用小配置构建）准备 Longformer 模型，把 attention_mask 中 <s> 设为全局、其余设为本地，前向取首 token 表示接一个 nn.Linear 分类头，跑通一个 toy batch 的前向与损失反传；并在文档中回答：若要使用 dilation>1 或自回归注意力，必须选哪种 attention_mode、为什么。",
+          "source_files": [
+            "longformer/longformer.py",
+            "longformer/sliding_chunks.py",
+            "longformer/diagonaled_mm_tvm.py",
+            "longformer/longformer_encoder_decoder.py",
+            "scripts/convert_model_to_long.ipynb"
+          ],
+          "title": "二次开发指南：扩展点、取舍与自定义任务",
+          "topic": "收束全篇：列出仓库的扩展点（更换骨干、新增 attention_mode、为任务设计全局注意力放置策略、接入自有数据），给出几种实现的取舍矩阵与已知局限，并示范一条最小二次开发路径。"
+        }
+      ]
+    }
+  ]
+}
