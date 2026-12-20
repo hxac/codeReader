@@ -1,0 +1,889 @@
+{
+  "head": "97df0bd2f7406a906206c9610aea795fbf52884c",
+  "project": "RL4LMs",
+  "rationale": "RL4LMs 是一个\"配置驱动、注册表组装\"的模块化 RL 微调框架，本大纲按\"先跑通、再拆块、后深挖、终扩展\"组织：第 1 单元从项目定位、目录与唯一入口 train_text_generation.py 出发，用零数据依赖的合成任务（dummy_pool + increasing_numbers）让读者以最小成本完成首次训练；第 2、3 单元拆解最可插拔的三个构建块——数据池（Sample/TextGenPool）、gym 化环境（TextGenEnv/Observation/PrioritySampler）与奖励指标体系（RewardFunction/BaseMetric），这是理解\"文本生成即序列决策\"的关键；第 4 单元进入 LM actor-critic 策略（base/causal/seq2seq 双族与 HF generate 逐步 logits 改造）；第 5 单元沿 alg_wrappers 的 rollout 主链路把 KL 奖励、GAE 与 PPO/A2C/TRPO/NLPO（动作掩码）串成完整闭环；第 6 单元补全 OnPolicyTrainer 装配、七大注册表、日志与断点续训及监督基线；第 7 单元以端到端接入新任务、自定义算法与策略、并行与显存、偏好奖励建模收官，最后用架构复盘收束。全部实践任务优先使用合成任务与小型模型，无 GPU/大数据也能动手。",
+  "units": [
+    {
+      "id": "u1",
+      "level": "beginner",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [],
+          "filename": "u1-l1-project-overview.md",
+          "id": "u1-l1",
+          "learning_goals": [
+            "说出 RL4LMs 解决的核心问题及其与监督微调的区别",
+            "列举四种在线策略算法与两类 LM 策略（causal/seq2seq）",
+            "理解\"以 NLG 指标当奖励、以 token 为动作\"的基本思路"
+          ],
+          "level": "beginner",
+          "minimal_modules": [
+            "项目定位与论文背景",
+            "四大构建块与任务全景",
+            "技术栈与依赖"
+          ],
+          "order": 1,
+          "practice_task": "克隆仓库并执行 pip install -e . 完成本地安装，打印 torch/transformers/stable_baselines3 的版本；随后从 README 挑选一个你最感兴趣的任务，用一句话写下它适合用什么指标当奖励函数。",
+          "source_files": [
+            "README.md",
+            "setup.py",
+            "requirements.txt"
+          ],
+          "title": "RL4LMs 是什么：用强化学习微调语言模型",
+          "topic": "介绍 RL4LMs 的定位：一个用 PPO/NLPO/A2C/TRPO 在线策略算法、以任意奖励函数微调语言模型的模块化 RL 库。梳理它的四大可定制构建块（数据集、奖励函数、评估指标、策略）与支持的 7 类 NLP 任务。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l1"
+          ],
+          "filename": "u1-l2-repo-layout-and-entry.md",
+          "id": "u1-l2",
+          "learning_goals": [
+            "画出 rl4lms/algorithms、data_pools、envs、core_components 与 scripts 的职责地图",
+            "读懂入口脚本如何把 YAML 各配置块传给 Trainer",
+            "掌握 CLI 参数（config_path、log_to_wandb 等）的作用"
+          ],
+          "level": "beginner",
+          "minimal_modules": [
+            "仓库目录地图",
+            "入口脚本与参数解析",
+            "配置到 Trainer 的分派逻辑"
+          ],
+          "order": 2,
+          "practice_task": "只读代码完成一张映射表：YAML 六个顶层键分别对应 Trainer 构造函数的哪个参数；再运行 python scripts/training/train_text_generation.py --help，记录每个 CLI 参数的含义。",
+          "source_files": [
+            "scripts/training/train_text_generation.py",
+            "README.md"
+          ],
+          "title": "源码地图：从 train_text_generation.py 进入",
+          "topic": "讲解仓库目录组织（rl4lms 包与 scripts/），并精读唯一训练入口 train_text_generation.py：命令行参数、YAML 加载、Tracker 构建，以及按 alg id 是否含 supervised 分派到 OnPolicyTrainer 或 SupervisedTrainer。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l2"
+          ],
+          "filename": "u1-l3-yaml-config-quickstart.md",
+          "id": "u1-l3",
+          "learning_goals": [
+            "说出每个配置块最终实例化成哪个类",
+            "理解 env 与 alg 参数之间的联动（如 max_new_tokens 对齐 max_episode_length）",
+            "跑通一次完整训练并找到产出文件"
+          ],
+          "level": "beginner",
+          "minimal_modules": [
+            "六大配置块详解",
+            "合成任务配置解读",
+            "任务配置目录速览"
+          ],
+          "order": 3,
+          "practice_task": "运行 scripts/training/task_configs/synthetic_generate_increasing_numbers/gpt2_ppo.yml（可把 n_iters、n_envs 调小）；训练结束后打开 base_path_to_store_results 下的结果目录，找到 rollout_info.jsonl 并观察 ep_rew 是否随训练上升。",
+          "source_files": [
+            "scripts/training/task_configs/synthetic_generate_increasing_numbers/gpt2_ppo.yml",
+            "scripts/training/task_configs/summarization/t5_ppo.yml",
+            "README.md"
+          ],
+          "title": "跑通第一次训练：YAML 配置与合成任务",
+          "topic": "逐块解析 YAML 配置 schema：tokenizer、reward_fn、datapool、env（n_envs/max_episode_length/terminate_on_eos 等）、alg（args/kl_div/policy）与 train_evaluation。用合成任务（生成递增数字）完成首次训练。"
+        }
+      ],
+      "order": 1,
+      "title": "起步：认识 RL4LMs 并跑通首次训练"
+    },
+    {
+      "id": "u2",
+      "level": "intermediate",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l3"
+          ],
+          "filename": "u2-l1-datapool-and-sample.md",
+          "id": "u2-l1",
+          "learning_goals": [
+            "理解 Sample 四个字段在训练中的角色",
+            "掌握通过继承 TextGenPool.prepare 接入新数据的方法",
+            "会用 DataPoolRegistry 按 id 取 train/val/test 三个 split"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "Sample 数据类",
+            "TextGenPool 与 prepare 工厂",
+            "内置任务数据池与注册表"
+          ],
+          "order": 1,
+          "practice_task": "参照 TestTextGenPool，用你自己准备的 10~20 条数据实现 MyDataPool 子类并实例化三个 split；再阅读 CNNDailyMail 的 prepare，写注释说明 prompt_prefix 参数如何被使用。",
+          "source_files": [
+            "rl4lms/data_pools/text_generation_pool.py",
+            "rl4lms/data_pools/custom_text_generation_pools.py",
+            "rl4lms/envs/text_generation/test_datapool.py",
+            "rl4lms/envs/text_generation/registry.py"
+          ],
+          "title": "统一数据抽象：Sample 与 TextGenPool",
+          "topic": "讲解 Sample 数据类（id/prompt/references/meta_data）与 TextGenPool 的 prepare 工厂方法模式；浏览 13 个已注册数据池（cnn_daily_mail、imdb、commongen、totto、daily_dialog 等）如何把 HuggingFace datasets 装配成统一样本格式。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l1"
+          ],
+          "filename": "u2-l2-textgen-env.md",
+          "id": "u2-l2",
+          "learning_goals": [
+            "说出观测空间六个键各自的形状与含义",
+            "理解动作=token id、done=EOS 或步数上限的判定逻辑",
+            "掌握 PrioritySampler 的 priority_scale 采样策略"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "观测与动作空间",
+            "reset/step 流程",
+            "优先级采样器"
+          ],
+          "order": 2,
+          "practice_task": "绕开训练器，直接用 dummy_pool、increasing_numbers 奖励和一个 gpt2 tokenizer 构造 TextGenEnv；循环随机采样 action 调用 step 并打印 reward 与 info['output']，直到 done，分别观察 EOS 终止与步数终止两种情况。",
+          "source_files": [
+            "rl4lms/envs/text_generation/env.py",
+            "rl4lms/core_components/sampler.py",
+            "rl4lms/data_pools/text_generation_pool.py"
+          ],
+          "title": "把文本生成变成 gym 环境：TextGenEnv",
+          "topic": "精读 TextGenEnv：六键 Dict 观测空间与词表大小的 Discrete 动作空间（含 t5/mt5 词表取整到 2 的幂的特殊处理）；reset 如何用 PrioritySampler 按权重抽样本；step 如何更新观测、判定 done 并调用奖励函数。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l2"
+          ],
+          "filename": "u2-l3-observation.md",
+          "id": "u2-l3",
+          "learning_goals": [
+            "理解状态=(prompt, 已生成前缀)的编码方式",
+            "画出 prompt/context/input 三个张量的形状与 padding 布局",
+            "解释 context_start_token 为何只对编码器-解码器模型有意义"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "Observation 字段总览",
+            "init_from_sample 与 context 初始化",
+            "update 与 _concat 拼接"
+          ],
+          "order": 3,
+          "practice_task": "运行 observation.py 自带的 __main__ 演示并改造它：每执行一次 update 就打印 context_text 与 tokenizer 解码结果，验证\"动作即生成 token\"；再用一张手绘图记录 context 张量在 3 步内的变化。",
+          "source_files": [
+            "rl4lms/envs/text_generation/observation.py",
+            "rl4lms/envs/text_generation/env.py"
+          ],
+          "title": "状态的数据结构：Observation 的增量更新",
+          "topic": "精读 Observation：init_from_sample 如何编码 prompt、初始化 context（含 seq2seq 的 context_start_token），update 如何把 context 左移一位并追加新动作，_concat 如何保持左 padding 拼接出模型输入。"
+        }
+      ],
+      "order": 2,
+      "title": "数据抽象与文本生成环境"
+    },
+    {
+      "id": "u3",
+      "level": "intermediate",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l3"
+          ],
+          "filename": "u3-l1-reward-function-contract.md",
+          "id": "u3-l1",
+          "learning_goals": [
+            "写出奖励函数五个输入各自的作用",
+            "理解稀疏奖励（done 时打分）与逐步奖励的实现差异",
+            "能独立实现并注册一个自定义奖励"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "奖励基类与调用契约",
+            "稀疏 vs 逐步奖励",
+            "两个合成奖励精读"
+          ],
+          "order": 1,
+          "practice_task": "实现 MyRewardFunction：done 时按生成文本中数字字符的占比打分，否则返回 0；接入你在上一单元构造的环境单测它，并通过 RewardFunctionRegistry.add 注册为 my_digit_ratio。",
+          "source_files": [
+            "rl4lms/envs/text_generation/reward.py",
+            "rl4lms/envs/text_generation/test_reward.py",
+            "rl4lms/envs/text_generation/observation.py"
+          ],
+          "title": "奖励函数契约：从逐步打分到稀疏奖励",
+          "topic": "讲解 RewardFunction.__call__(prev_obs, action, current_obs, done, meta_info) 的契约与调用时机，区分逐步奖励与 episode 结束时的一次性奖励；精读两个合成奖励 RewardIncreasingNumbers 与 RewardSentencesWithDates。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u3-l1"
+          ],
+          "filename": "u3-l2-metric-based-rewards.md",
+          "id": "u3-l2",
+          "learning_goals": [
+            "说出指标奖励的通用包装套路（done 时调用对应 BaseMetric）",
+            "理解 shaping 奖励如何与指标奖励组合",
+            "解释 BatchedRewardFunction 的动机与 -inf 占位回填机制"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "指标奖励包装套路",
+            "奖励塑形函数",
+            "批式奖励与回填机制"
+          ],
+          "order": 2,
+          "practice_task": "仿照 RougeRewardFunction 实现一个包装 SacreBLEUMetric 的自定义奖励；再仿照 BatchedCommonGenPenaltyShapingFunction 写它的批式版本，并在 TextGenEnv.step 上验证批式奖励的 -inf 占位行为。",
+          "source_files": [
+            "rl4lms/envs/text_generation/reward.py",
+            "rl4lms/envs/text_generation/metric.py",
+            "rl4lms/envs/text_generation/env.py",
+            "rl4lms/envs/text_generation/registry.py"
+          ],
+          "title": "用 NLG 指标当奖励：从 ROUGE 到 BERTScore",
+          "topic": "讲解 reward.py 中十余个把 NLG 指标包装成奖励的类（Rouge、Meteor、BLEU、BERTScore、BLEURT、PARENT、TER、chrF 等），以及 CommonGen 惩罚塑形与 BatchedRewardFunction 批式奖励；重点理解 env.step 对批式奖励先置 -inf、由 rollout 阶段统一回填的机制。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u3-l2"
+          ],
+          "filename": "u3-l3-metrics-and-eval.md",
+          "id": "u3-l3",
+          "learning_goals": [
+            "按 BaseMetric 契约实现一个自定义指标",
+            "读懂 evaluate_on_samples 从生成到落盘的完整流程",
+            "理解 sentence-level 与 corpus-level 两类分数的用途"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "BaseMetric 契约",
+            "evaluate_on_samples 流程",
+            "预测后处理器"
+          ],
+          "order": 3,
+          "practice_task": "实现 MyMetric（返回生成长度的句子级分布与语料级均值）并注册到 MetricRegistry；把它加进合成任务配置的 train_evaluation/metrics，跑通一次训练后检查 val_split_metrics.jsonl 与各 epoch 预测 json 的内容结构。",
+          "source_files": [
+            "rl4lms/envs/text_generation/metric.py",
+            "rl4lms/envs/text_generation/evaluation_utils.py",
+            "rl4lms/envs/text_generation/test_metric.py",
+            "rl4lms/envs/text_generation/post_processors.py"
+          ],
+          "title": "评估指标与验证管线：BaseMetric 与 evaluate_on_samples",
+          "topic": "讲解 BaseMetric.compute 的输入输出约定（句子级分数列表 + 语料级分数），以及 evaluation_utils.evaluate_on_samples 如何批量生成、逐指标计算、组装预测字典并交给 Tracker 落盘。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u3-l2"
+          ],
+          "filename": "u3-l4-learned-preference-rewards.md",
+          "id": "u3-l4",
+          "learning_goals": [
+            "理解\"指标→学习型奖励\"的升级路径",
+            "读懂 CommonGenPrefRM 的奖励组合公式",
+            "知道意图分类器的数据来源与训练脚本"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "分类器奖励",
+            "偏好奖励 CommonGenPrefRM",
+            "意图分类器训练脚本"
+          ],
+          "order": 4,
+          "practice_task": "用一个小型情感分类模型实现 LearnedRewardFunction 风格的自定义奖励并注册；在 dummy_pool 的几条文本上跑通打分逻辑，并写两句话说明是否把 prompt 拼进打分输入的取舍。",
+          "source_files": [
+            "rl4lms/envs/text_generation/preference_reward.py",
+            "rl4lms/envs/text_generation/reward.py",
+            "scripts/reward-modeling/train_intent_classifier.py"
+          ],
+          "title": "学习型奖励与偏好奖励模型",
+          "topic": "讲解两类数据驱动的奖励：用预训练分类器打分的 LearnedRewardFunction/LearnedBatchedRewardFunction，以及 CommonGenPrefRM 如何把偏好模型分数、METEOR 与概念缺失惩罚组合成批式奖励；并了解 daily_dialog 任务的意图分类器如何在 scripts/reward-modeling 中训练。"
+        }
+      ],
+      "order": 3,
+      "title": "奖励函数与评估指标"
+    },
+    {
+      "id": "u4",
+      "level": "intermediate",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l3"
+          ],
+          "filename": "u4-l1-base-policy.md",
+          "id": "u4-l1",
+          "learning_goals": [
+            "列出策略必须实现的抽象方法及各自的调用方",
+            "理解 actor 与 critic 共用一个 LM 的设计",
+            "知道 registry 从 policy/ 包导入的是哪四个策略类"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "抽象方法清单",
+            "输出数据类",
+            "与旧版 policy.py 的关系"
+          ],
+          "order": 1,
+          "practice_task": "写一个继承 LMActorCriticPolicy 但不实现任何抽象方法的类并尝试实例化，收集触发的 NotImplementedError 列表；据此整理\"必须实现的方法 + 各自被 rollout 还是 train 调用\"的对照表。",
+          "source_files": [
+            "rl4lms/envs/text_generation/policy/base_policy.py",
+            "rl4lms/envs/text_generation/policy.py",
+            "rl4lms/envs/text_generation/registry.py"
+          ],
+          "title": "策略的公共契约：LMActorCriticPolicy",
+          "topic": "精读 policy/base_policy.py：LMActorCriticPolicy 定义了哪些抽象方法（_build_model_heads/forward_policy/forward_value/evaluate_actions/get_log_probs_ref_model 等）与 PolicyOutput/ValueOutput/GenerationOutputs 等数据类；顺带说明旧版单文件 policy.py 与新 policy/ 包的关系。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u4-l1"
+          ],
+          "filename": "u4-l2-causal-policy.md",
+          "id": "u4-l2",
+          "learning_goals": [
+            "说出三份模型各自在算法中的用途",
+            "理解增量生成与 past_model_kwargs 缓存机制",
+            "掌握 evaluate_actions 如何组合 policy 与 value 前向"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "三模型与 value head",
+            "增量前向与缓存",
+            "并行模式选择"
+          ],
+          "order": 2,
+          "practice_task": "直接实例化 CausalLMActorCriticPolicy（gpt2），用一条合成观测分别调用 forward_policy/forward_value/get_log_probs_ref_model，打印 log_prob、value、ref_log_prob 的形状，并核对 kl_div = raw_log_prob − ref_log_prob 的数值。",
+          "source_files": [
+            "rl4lms/envs/text_generation/policy/causal_policy.py",
+            "rl4lms/envs/text_generation/policy/base_policy.py"
+          ],
+          "title": "解码器-only 策略：CausalLMActorCriticPolicy",
+          "topic": "精读 causal 策略：如何同时构建 policy/value/ref 三份 GPT-2、value head 接在最后隐藏状态上；forward_policy/forward_value/get_log_probs_ref_model 如何用 past_model_kwargs 做增量前向；以及 model parallel 与 DataParallel 的分支选择。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u4-l2"
+          ],
+          "filename": "u4-l3-seq2seq-policy.md",
+          "id": "u4-l3",
+          "learning_goals": [
+            "说出 causal 与 seq2seq 策略在输入构造上的本质差异",
+            "理解 context_start_token=0 对 T5 解码初始化的意义",
+            "能把 YAML 的 policy 配置字段对应到策略类参数"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "编码器-解码器输入构造",
+            "解码器价值头",
+            "与 config 的字段对应"
+          ],
+          "order": 3,
+          "practice_task": "实例化 Seq2SeqLMActorCriticPolicy（t5-base），对 \"Summarize: …\" 风格 prompt 调用 generate()；对比 Observation.init_from_sample 设置/不设置 context_start_token 时 context 张量与生成行为的差异，并写一段解释。",
+          "source_files": [
+            "rl4lms/envs/text_generation/policy/seq2seq_policy.py",
+            "rl4lms/envs/text_generation/observation.py",
+            "scripts/training/task_configs/summarization/t5_ppo.yml"
+          ],
+          "title": "编码器-解码器策略：Seq2SeqLMActorCriticPolicy",
+          "topic": "精读 seq2seq 策略：prompt 送编码器、context 送解码器的输入构造，value head 挂在解码器隐藏状态上，以及 context_start_token 与 Observation.init_from_sample 的联动；结合 t5_ppo.yml 看 config 如何映射到这些行为。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u4-l2"
+          ],
+          "filename": "u4-l4-hf-generation-override.md",
+          "id": "u4-l4",
+          "learning_goals": [
+            "理解为什么 rollout 需要每步 logits 而不只是最终文本",
+            "读懂 __bases__ 替换技巧的原理与风险",
+            "知道 GenerationOutputs 各字段的来源"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "override_generation_routines",
+            "raw+processed logits 双通道",
+            "生成参数适配（min_length 等）"
+          ],
+          "order": 4,
+          "practice_task": "在独立脚本中对 gpt2 先执行 override_generation_routines 再 generate(output_scores=True)，验证 scores 每个元素是 (raw, processed) 二元组并打印形状；再对比未打补丁时的默认结构，用 3 行代码记录差异。",
+          "source_files": [
+            "rl4lms/envs/text_generation/hf_generation_utils.py",
+            "rl4lms/envs/text_generation/policy/base_policy.py"
+          ],
+          "title": "改造 HF generate：返回每步的 raw/processed logits",
+          "topic": "讲解 hf_generation_utils.py 的核心思路：override_generation_routines 通过替换模型的 GenerationMixin 基类，让 generate 返回每步 (raw_logits, processed_logits) 二元组，从而支持动作掩码与逐步 log-prob 提取；并解释 causal LM 的 min_length 修正。"
+        }
+      ],
+      "order": 4,
+      "title": "LM Actor-Critic 策略"
+    },
+    {
+      "id": "u5",
+      "level": "intermediate",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [
+            "u4-l4",
+            "u3-l1"
+          ],
+          "filename": "u5-l1-rollout-wrapper.md",
+          "id": "u5-l1",
+          "learning_goals": [
+            "按顺序复述一次 rollout 的十个关键步骤",
+            "理解为什么 buffer 是 1-D 扁平的以及 GAE 何时触发",
+            "定位批式奖励与 KL 奖励在代码中的回填位置"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "generate_batch 流程",
+            "TransitionInfo 与扁平 buffer",
+            "GAE 与批式奖励回填"
+          ],
+          "order": 1,
+          "practice_task": "在自己的克隆里给 generate_batch 增加统计：按 episode 累计 task_reward 与 kl_reward 并打印；跑一次合成任务训练，用 2~3 句话解释两条曲线的此消彼长关系。",
+          "source_files": [
+            "rl4lms/envs/text_generation/alg_wrappers.py",
+            "rl4lms/envs/text_generation/policy/base_policy.py",
+            "rl4lms/envs/text_generation/env.py"
+          ],
+          "title": "Rollout 主链路：wrap_onpolicy_alg 精读",
+          "topic": "精读 alg_wrappers.py：collect_rollouts→generate_batch→_add_to_buffer 的完整流程——先整批 HF generate，再逐步过环境与三路前向（policy/value/ref），KL 奖励在线计算，TransitionInfo 落入 1-D 扁平 MaskableDictRolloutBuffer 并在 buffer 满时计算 GAE。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u5-l1"
+          ],
+          "filename": "u5-l2-kl-controller.md",
+          "id": "u5-l2",
+          "learning_goals": [
+            "写出 KL 奖励的计算公式并定位对应代码行",
+            "解释自适应 KL 控制器的更新规则（clip ±0.2、步长 0.1）",
+            "在 YAML 中配置 kl_div 的 coeff 与 target_kl"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "KL 奖励计算",
+            "自适应系数规则",
+            "配置字段与状态保存"
+          ],
+          "order": 2,
+          "practice_task": "直接运行 kl_controllers.py 的 __main__ 演示；再构造一段 kl_div 序列（如 0.5→0.05 递减）模拟 controller.step 的收敛过程，用 matplotlib 或纯 print 画出 kl_coeff 的变化轨迹。",
+          "source_files": [
+            "rl4lms/envs/text_generation/kl_controllers.py",
+            "rl4lms/envs/text_generation/alg_wrappers.py",
+            "rl4lms/envs/text_generation/warm_start.py",
+            "scripts/training/task_configs/synthetic_generate_increasing_numbers/gpt2_ppo.yml"
+          ],
+          "title": "让 LM 别跑偏：KL 奖励与自适应控制器",
+          "topic": "讲解总奖励 = 任务奖励 + (−kl_coeff·(logπ−logπ_ref)) 的实现，KLController 依据实测 KL 与 target_kl 自适应调节系数，以及 KL 系数如何随 warm start 保存与恢复。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u5-l1"
+          ],
+          "filename": "u5-l3-ppo.md",
+          "id": "u5-l3",
+          "learning_goals": [
+            "写出 PPO 的总损失并指出代码位置",
+            "理解 ratio、clip_range 与优势的配合关系",
+            "说出 target_kl 早停触发的具体行为"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "损失函数拆解",
+            "早停与日志",
+            "与 SB3 原版的差异"
+          ],
+          "order": 3,
+          "practice_task": "在合成任务上做三组小实验（ent_coef=0/0.001/0.01，各跑约 20 iter），对比 rollout_info.jsonl 的 ep_rew 曲线，写 200 字总结熵系数对探索与收敛的影响。",
+          "source_files": [
+            "rl4lms/algorithms/ppo/ppo.py",
+            "rl4lms/envs/text_generation/alg_wrappers.py",
+            "scripts/training/task_configs/synthetic_generate_increasing_numbers/gpt2_ppo.yml"
+          ],
+          "title": "PPO 训练循环精读",
+          "topic": "精读 ppo.py 的 train()：clipped surrogate loss、优势归一化、值损失与熵正则、approx KL 早停（1.5×target_kl）与梯度裁剪；并指出它相对 SB3 原版为适配 LM 策略所做的改动。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u5-l3"
+          ],
+          "filename": "u5-l4-a2c-trpo.md",
+          "id": "u5-l4",
+          "learning_goals": [
+            "说出 A2C 与 PPO 在损失与 buffer 使用上的差异",
+            "解释 TRPO 的策略更新如何满足 KL 约束",
+            "读懂共轭梯度求解器在解什么方程"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "A2C 损失",
+            "TRPO 自然梯度与线搜索",
+            "algo_utils 工具函数"
+          ],
+          "order": 4,
+          "practice_task": "分别用 gpt2_a2c.yml 与 gpt2_trpo.yml 跑合成任务并与 PPO 结果对比收敛速度；给 conjugate_gradient_solver 逐行写注释，说明它如何近似解 Hx=g。",
+          "source_files": [
+            "rl4lms/algorithms/a2c/a2c.py",
+            "rl4lms/algorithms/trpo/trpo.py",
+            "rl4lms/algorithms/common/algo_utils.py",
+            "scripts/training/task_configs/synthetic_generate_increasing_numbers/gpt2_a2c.yml",
+            "scripts/training/task_configs/synthetic_generate_increasing_numbers/gpt2_trpo.yml"
+          ],
+          "title": "A2C 与 TRPO：另两条更新路线",
+          "topic": "对比精读 a2c.py 的简单策略梯度损失与 trpo.py 的自然梯度更新（KL 约束下用共轭梯度求解步长再做线搜索），以及 algo_utils.py 中的 conjugate_gradient_solver/flat_grad/quantile_huber_loss 工具。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u5-l3"
+          ],
+          "filename": "u5-l5-nlpo-masking.md",
+          "id": "u5-l5",
+          "learning_goals": [
+            "解释动作掩码如何等效缩小词表动作空间",
+            "追踪 action_masks 从 generate 到 evaluate_actions 的数据流",
+            "会配置 top_mask/min_tokens_to_keep 等掩码参数"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "掩码模型与 top-k 掩码",
+            "可掩码分布与 logits 处理器",
+            "掩码 buffer 与数据流"
+          ],
+          "order": 5,
+          "practice_task": "用 gpt2_nlpo.yml 跑合成任务；把 top_mask 设为两档（如 50 与 500）各跑一次，对比 ep_rew 与 entropy 指标差异，并说明 min_tokens_to_keep 的兜底作用。",
+          "source_files": [
+            "rl4lms/algorithms/nlpo/nlpo.py",
+            "rl4lms/envs/text_generation/policy/causal_policy.py",
+            "rl4lms/algorithms/common/maskable/distributions.py",
+            "rl4lms/algorithms/common/maskable/buffers.py",
+            "rl4lms/algorithms/common/maskable/logits_processor.py",
+            "scripts/training/task_configs/synthetic_generate_increasing_numbers/gpt2_nlpo.yml"
+          ],
+          "title": "NLPO：带动作掩码的 PPO",
+          "topic": "讲解 NLPO 的核心思想：用一个 mask 模型（ref 或 learned）只保留 top-k 概率 token 作为合法动作；掩码如何经 MaskableCategoricalDistribution、MaskLogitsProcessor 与 MaskableDictRolloutBuffer 在 generate→buffer→train() 间流动，以及 target_update_iterations 到期更新 mask 模型。"
+        }
+      ],
+      "order": 5,
+      "title": "在线策略算法与 Rollout 机制"
+    },
+    {
+      "id": "u6",
+      "level": "intermediate",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [
+            "u5-l1"
+          ],
+          "filename": "u6-l1-onpolicy-trainer.md",
+          "id": "u6-l1",
+          "learning_goals": [
+            "复述从 config 到 alg 实例的装配顺序",
+            "计算一次迭代实际消耗的环境步数（n_envs×n_steps）",
+            "指出训练前评估、周期评估与最终评估在代码中的位置"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "build_* 工厂函数",
+            "训练-评估循环",
+            "迭代与步数语义"
+          ],
+          "order": 1,
+          "practice_task": "手写一个约 30 行的脚本绕过入口脚本：import 各 build_* 函数装配 env/alg 后直接调用 alg.learn(少量步)，再手动调用 evaluate_on_samples 完成一次评估，验证你已理解装配链。",
+          "source_files": [
+            "rl4lms/envs/text_generation/training_utils.py",
+            "scripts/training/train_text_generation.py",
+            "scripts/training/task_configs/summarization/t5_ppo.yml"
+          ],
+          "title": "装配一切：OnPolicyTrainer 精读",
+          "topic": "精读 training_utils.py：六个 build_* 工厂（tokenizer/reward/metrics/datapool/env/alg）如何把 config 变成运行时对象；train_and_eval 的外层循环语义——n_iters 次迭代、每次 alg.learn(n_envs×n_steps) 步、按 eval_every/save_every 评估与存档。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u6-l1"
+          ],
+          "filename": "u6-l2-registries.md",
+          "id": "u6-l2",
+          "learning_goals": [
+            "说出每个注册表管理的组件类型",
+            "跟踪 build_alg 中 Policy/Algorithm/Wrapper 三个注册表的协作",
+            "掌握用 Registry.add 接入自定义组件的标准姿势"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "注册表清单与职责",
+            "id→类的解析路径",
+            "自定义组件接入流程"
+          ],
+          "order": 2,
+          "practice_task": "把你前面实现的 MyDataPool、MyRewardFunction、MyMetric 统一通过 Registry.add 注册，并写一个\"注册→装配→跑 2 个 iter\"的脚本，让 YAML 配置之外的代码路径也能复用同一套组件。",
+          "source_files": [
+            "rl4lms/envs/text_generation/registry.py",
+            "README.md"
+          ],
+          "title": "一切皆可插拔：七大注册表",
+          "topic": "梳理 registry.py 的七个注册表（DataPool/RewardFunction/Metric/Policy/Algorithm/Wrapper/PostProcessor）的 get/add 模式，说明 config 里的字符串 id 如何解析成 Python 类，以及自定义组件如何走 Registry.add 接入。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u6-l1"
+          ],
+          "filename": "u6-l3-logging-warmstart.md",
+          "id": "u6-l3",
+          "learning_goals": [
+            "列出一次实验目录中的 8 类文件及其写入者",
+            "跟踪从 save_trainer_state 到 load_trainer_state 的恢复流程",
+            "会用 CLI 参数接入 wandb 记录训练指标"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "Tracker 工件清单",
+            "三层 warm start mixin",
+            "断点续训实验"
+          ],
+          "order": 3,
+          "practice_task": "跑一个约 10 iter 的合成任务并在中途 Ctrl-C，再以相同 base_path 重启，在日志里确认 Warm starting 与 current_iter 恢复；最后整理一张\"文件↔写入代码\"对照表。",
+          "source_files": [
+            "rl4lms/envs/text_generation/logging_utils.py",
+            "rl4lms/envs/text_generation/warm_start.py",
+            "rl4lms/envs/text_generation/training_utils.py"
+          ],
+          "title": "实验管理：Tracker 日志与 Warm Start 断点续训",
+          "topic": "讲解 logging_utils.Tracker 产出的全部工件（rollout/training/val/test 的 jsonl、各 split 预测 json、最终模型、config.json），以及 warm_start.py 三层 mixin（policy/alg/trainer）如何支撑 checkpoint 递增式断点续训与 KL 系数恢复。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u6-l1"
+          ],
+          "filename": "u6-l4-supervised-trainer.md",
+          "id": "u6-l4",
+          "learning_goals": [
+            "复述 SupervisedTrainer 的装配流程",
+            "理解 causal 与 seq2seq 两种 tokenize/collator 差异",
+            "解释监督 warm start 对 RL 训练的意义"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "分派条件与装配",
+            "数据集构造与 tokenize",
+            "评估回调与 warm start 衔接"
+          ],
+          "order": 4,
+          "practice_task": "对照阅读 t5_supervised.yml 与 t5_ppo_on_supervised.yml，说明 model_name 如何从监督产出衔接到 RL 配置；在合成任务或小数据上跑通一次 supervised 训练并记录评估输出。",
+          "source_files": [
+            "rl4lms/envs/text_generation/training_utils.py",
+            "rl4lms/envs/text_generation/utils_supervised.py",
+            "scripts/training/task_configs/summarization/t5_supervised.yml"
+          ],
+          "title": "监督训练基线：SupervisedTrainer",
+          "topic": "讲解 alg id 含 supervised 时的另一条训练路径：SupervisedTrainer 如何包装 HuggingFace Trainer（tokenize_causal/seq2seq、DataCollator、EvalCallack 评估回调），以及为什么先做监督训练再在其上做 RL（*_on_supervised 配置的衔接方式）。"
+        }
+      ],
+      "order": 6,
+      "title": "训练器、注册表与实验管理"
+    },
+    {
+      "id": "u7",
+      "level": "advanced",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [
+            "u6-l2",
+            "u3-l2"
+          ],
+          "filename": "u7-l1-new-task-walkthrough.md",
+          "id": "u7-l1",
+          "learning_goals": [
+            "独立完成\"数据→奖励→指标→配置\"的接入闭环",
+            "为不同任务选择合适的奖励（指标型/学习型）",
+            "排解接入新任务时的常见错误"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "接入清单",
+            "奖励与指标选型",
+            "配置组装与验收"
+          ],
+          "order": 1,
+          "practice_task": "从 HuggingFace datasets 选一个小数据集（如 xsum 子集或自带文本），实现 DataPool+奖励+Metric 三件套并注册，编写 config 跑 3 个 iter，最终产出 val_split_metrics.jsonl 与预测文件。",
+          "source_files": [
+            "rl4lms/data_pools/text_generation_pool.py",
+            "rl4lms/data_pools/custom_text_generation_pools.py",
+            "rl4lms/envs/text_generation/registry.py",
+            "scripts/training/task_configs/common_gen/t5_ppo.yml"
+          ],
+          "title": "实战：从零接入一个新任务",
+          "topic": "以一个小数据集为例串起全链路：实现 TextGenPool 子类→选择/实现奖励与指标→注册→编写 YAML→训练并评估；并给出常见坑（prompt 模板、长度限制、指标选择）。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u5-l3",
+            "u6-l2"
+          ],
+          "filename": "u7-l2-custom-algorithm.md",
+          "id": "u7-l2",
+          "learning_goals": [
+            "说明算法作者只需写 train() 的原因",
+            "实现 clip_range 随训练进度衰减的 PPO 变体",
+            "完成从注册到 YAML 调用的闭环"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "算法扩展点与契约",
+            "train() 实现模板",
+            "注册与配置闭环"
+          ],
+          "order": 2,
+          "practice_task": "实现 MyPPO（在 PPO 基础上让 clip_range 随进度线性衰减到 0.05），注册进 AlgorithmRegistry 与 WrapperRegistry，写一份 alg.id 指向它的合成任务 YAML 并跑通一次。",
+          "source_files": [
+            "rl4lms/algorithms/ppo/ppo.py",
+            "rl4lms/envs/text_generation/alg_wrappers.py",
+            "rl4lms/envs/text_generation/registry.py"
+          ],
+          "title": "二次开发：实现你自己的在线策略算法",
+          "topic": "讲解 RL4LMs 的算法扩展点：只需继承 stable-baselines3 的 OnPolicyAlgorithm 实现 train()，rollout/奖励/日志全部由 wrap_onpolicy_alg 代劳；再走完 AlgorithmRegistry+WrapperRegistry 注册闭环，让 YAML 直接用你的算法 id。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u4-l2",
+            "u6-l2"
+          ],
+          "filename": "u7-l3-custom-policy.md",
+          "id": "u7-l3",
+          "learning_goals": [
+            "在不破坏 rollout 契约的前提下替换 value head",
+            "理解 PolicyOutput/EvaluateActionsOutput 各字段对训练的意义",
+            "掌握 PolicyRegistry 注册自定义策略的流程"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "策略扩展点",
+            "critic 架构定制",
+            "masked 策略扩展"
+          ],
+          "order": 3,
+          "practice_task": "子类化 CausalLMActorCriticPolicy，把单层 value head 换成带 tanh 的两层 MLP，注册进 PolicyRegistry 后跑 5 个 iter 合成任务，确认无 shape 错误并对比 value_loss 曲线。",
+          "source_files": [
+            "rl4lms/envs/text_generation/policy/base_policy.py",
+            "rl4lms/envs/text_generation/policy/causal_policy.py",
+            "rl4lms/envs/text_generation/policy/seq2seq_policy.py",
+            "rl4lms/envs/text_generation/registry.py"
+          ],
+          "title": "二次开发：定制 LM Actor-Critic 策略",
+          "topic": "讲解策略层的扩展点：覆盖 _build_model_heads 换 critic 架构、覆盖 evaluate_actions 改训练前向、在 masked 变体上扩展 update_mask_model；并对比 causal 与 seq2seq 两族策略的定制差异。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u6-l1"
+          ],
+          "filename": "u7-l4-parallelism-memory.md",
+          "id": "u7-l4",
+          "learning_goals": [
+            "说出 n_envs 影响的是吞吐还是更新",
+            "解释 model parallel 与 data parallel 的适用场景",
+            "根据显存调整 max_prompt_length/max_new_tokens/apply_model_parallel"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "向量化环境采样",
+            "模型并行与数据并行",
+            "批量与显存取舍"
+          ],
+          "order": 4,
+          "practice_task": "在合成任务上对比 n_envs=2/8 的每 iter 耗时与 ep_rew 曲线；若有 GPU 再对比 apply_model_parallel 开关的显存占用，整理成一张取舍表。",
+          "source_files": [
+            "rl4lms/envs/text_generation/training_utils.py",
+            "rl4lms/envs/text_generation/policy/causal_policy.py",
+            "rl4lms/algorithms/ppo/ppo.py",
+            "scripts/training/task_configs/synthetic_generate_increasing_numbers/gpt2_ppo.yml"
+          ],
+          "title": "并行与显存优化",
+          "topic": "讲解三层并行/批量机制：n_envs 个 TextGenEnv 经 SubprocVecEnv 多进程采样；策略内部按 is_parallelizable 选择 model parallel 或 DataParallel；PPO 对 n_steps×n_envs 与 batch_size 的整除关系及警告。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u3-l4",
+            "u7-l1"
+          ],
+          "filename": "u7-l5-preference-rm-crowdworking.md",
+          "id": "u7-l5",
+          "learning_goals": [
+            "说明众包标注如何变成奖励模型的训练数据",
+            "读懂意图分类器脚本的数据构造与训练配置",
+            "掌握偏好奖励的三个加权成分"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "众包模板与标注流",
+            "意图分类器训练/评估",
+            "偏好奖励组合"
+          ],
+          "order": 5,
+          "practice_task": "打开 scripts/crowdworking_templates/likert 中的一个 HTML 模板与其示例 CSV，画出\"标注→分类器训练→intent_accuracy 奖励/指标\"的数据管线图；有标注数据则用 train_intent_classifier.py 小样本训练一次，没有则标注替代数据来源并注明待确认。",
+          "source_files": [
+            "rl4lms/envs/text_generation/preference_reward.py",
+            "scripts/reward-modeling/train_intent_classifier.py",
+            "scripts/reward-modeling/evaluate_intent_classifier.py",
+            "rl4lms/envs/text_generation/reward.py"
+          ],
+          "title": "偏好奖励建模与众包数据",
+          "topic": "串联\"人评数据→学习型奖励\"的完整路径：scripts/crowdworking_templates 的 likert/pairwise 模板如何收集标注，train_intent_classifier.py 如何基于 DailyDialog 训练意图分类器，以及 CommonGenPrefRM 如何组合偏好分、METEOR 与概念惩罚。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u7-l2",
+            "u7-l3",
+            "u7-l4"
+          ],
+          "filename": "u7-l6-architecture-review.md",
+          "id": "u7-l6",
+          "learning_goals": [
+            "默画从 YAML 到模型保存的完整数据流图",
+            "指出各设计取舍的动机与代价",
+            "规划自己的进阶方向（自定义算法/新任务/奖励建模）"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "分层复盘",
+            "设计取舍与动机",
+            "与 RLHF 生态的对照"
+          ],
+          "order": 6,
+          "practice_task": "画出\"YAML→组件装配→rollout→训练→评估→保存\"的完整数据流图并标注每步用到的类与文件；再写 500 字短文：若要给 RL4LMs 增加一个 DPO 类算法，哪些层需要动、哪些层可直接复用。",
+          "source_files": [
+            "README.md",
+            "rl4lms/envs/text_generation/training_utils.py",
+            "rl4lms/envs/text_generation/registry.py",
+            "rl4lms/envs/text_generation/alg_wrappers.py"
+          ],
+          "title": "架构复盘与进阶路线",
+          "topic": "复盘整个系统分层（数据池→环境→奖励→策略→rollout 包装→算法→训练器→注册表）与关键设计取舍（1-D 扁平 buffer、HF generate 改造、双模型族策略），并把 RL4LMs 与论文结论及后续 RLHF 生态联系起来。"
+        }
+      ],
+      "order": 7,
+      "title": "高级实践与二次开发"
+    }
+  ]
+}
