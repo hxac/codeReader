@@ -1,0 +1,956 @@
+{
+  "head": "7f517dc46a6d6f69acdf735881cd403dc4d44033",
+  "project": "WildDet3D",
+  "rationale": "WildDet3D 本质上是\"2D 可提示检测(SAM3)+ 单目度量深度后端(LingBot-Depth)+ 3D 检测头(3D-MOOD 风格)\"的组合系统,外层还叠加了 vis4d 训练/评估框架、多数据集三阶段训练与丰富的应用 demo。因此大纲按\"先用起来 → 吃透推理链路 → 读懂模型主链路 → 补齐 3D 几何语言 → 深入检测头与几何后端 → 攻训练体系 → 攻评估协议 → 做二次开发\"的顺序推进:第 1 单元从零开始建立项目认知并跑通第一次推理;第 2 单元精读预处理、五种 prompt 模式、输出契约、可视化与推理加速;第 3 单元顺着 WildDet3D.forward 读懂\"SAM3 与深度后端并行 + 早融合 + 深监督\"的架构主链路与测试后处理;第 4 单元单独补相机射线、3D 框编码解码与旋转规范化,这是理解一切 3D 检测代码的数学底座;第 5 单元进入本仓库的自研核心(Det3DHead、GeometryBackendBase 接口、LingBot 后端、EarlyDepthFusion);第 6 单元覆盖 vis4d 配置、5-mode 提示采样 collator、多数据集比例采样、损失全景与冻结/检查点策略;第 7 单元讲解四种评估模式配置与 AP/ATE/ASE/AOE/ODS/Base-Novel 指标体系;第 8 单元以数据准备脚本、tracking/Boxer/Gradio 应用集成和扩展点实战收尾,完成从使用者到二次开发者的跨越。依赖关系上每篇只挂真正需要的前置,几何单元(第 4)与训练单元(第 6)相互独立可并行阅读;全部 30 篇均只引用真实存在的源码文件,third_party 子模块(sam3、lingbot_depth)仅作概念说明,不作为 source_files。",
+  "units": [
+    {
+      "id": "u1",
+      "level": "beginner",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [],
+          "filename": "u1-l1-project-overview.md",
+          "id": "u1-l1",
+          "learning_goals": [
+            "理解 promptable 3D detection 任务与开放词表检测的概念",
+            "说出 WildDet3D 的三大组件:SAM3、几何(深度)后端、3D 检测头",
+            "了解 WildDet3D-Data 数据集与三个阶段发布的 checkpoint 及其用途"
+          ],
+          "level": "beginner",
+          "minimal_modules": [
+            "README.md 概述与模型权重表",
+            "wilddet3d 包顶层导出(build_model/preprocess/optimize_for_inference)",
+            "5 种 prompt 模式表(docs/INFERENCE.md)"
+          ],
+          "order": 1,
+          "practice_task": "阅读 README.md 与 docs/INFERENCE.md,用 200 字总结 WildDet3D 解决什么问题;列出 text、box、point 三种提示各自适用的场景,并整理五种 prompt 模式(text/visual/visual+label/geometric/geometric+label)分别对应 one-to-many 还是 one-to-one。",
+          "source_files": [
+            "README.md",
+            "wilddet3d/__init__.py",
+            "docs/INFERENCE.md"
+          ],
+          "title": "项目总览:WildDet3D 是什么",
+          "topic": "介绍 WildDet3D 的定位——基于单张图像的开放词表、可提示 3D 目标检测;说明它由 SAM3 2D 检测、LingBot-Depth 单目深度与 3D 检测头组合而成,并介绍 text/box/point 三类提示与 5 种模式。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l1"
+          ],
+          "filename": "u1-l2-setup-installation.md",
+          "id": "u1-l2",
+          "learning_goals": [
+            "掌握依赖安装顺序:先 torch → vis4d → vis4d_cuda_ops → requirements.txt",
+            "理解 third_party 子模块与 wilddet3d/__init__.py 的 sys.path 注入机制",
+            "会用 huggingface-cli 下载 stage1/2/3 checkpoint 并知道各自用途"
+          ],
+          "level": "beginner",
+          "minimal_modules": [
+            "README.md 的 Installation 章节",
+            "requirements.txt 的分组注释",
+            "wilddet3d/__init__.py 的 sys.path 注入",
+            "README.md 的 Model Weights 章节"
+          ],
+          "order": 2,
+          "practice_task": "按 README 顺序创建 conda 环境(python=3.11)并完成全部依赖安装;用 huggingface-cli 下载 wilddet3d_alldata_all_prompt_v1.0.pt;执行 python -c \"import wilddet3d; print(wilddet3d.__all__)\" 验证安装成功,并记录过程中遇到的问题与解决办法。",
+          "source_files": [
+            "requirements.txt",
+            "README.md",
+            ".gitmodules",
+            "wilddet3d/__init__.py"
+          ],
+          "title": "环境搭建与权重下载",
+          "topic": "讲解如何从零搭建运行环境:conda 环境、固定版本 torch/vis4d/vis4d_cuda_ops 的安装顺序、requirements.txt、git 子模块(sam3、lingbot_depth),以及从 HuggingFace 下载三个阶段的模型权重。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l1"
+          ],
+          "filename": "u1-l3-repo-structure.md",
+          "id": "u1-l3",
+          "learning_goals": [
+            "说出 wilddet3d 包内每个子目录的职责(model/head/depth/loss/ops/data/eval/vis)",
+            "理解 configs/ 中 base、training、eval 三层配置的组织方式",
+            "知道 scripts/data_prep、demo/、docs/ 各自包含什么内容"
+          ],
+          "level": "beginner",
+          "minimal_modules": [
+            "wilddet3d 包结构(model/head/depth/loss/ops/data/eval/vis)",
+            "configs 目录结构(base/training/eval)",
+            "scripts 与 demo 目录",
+            "docs 文档索引"
+          ],
+          "order": 3,
+          "practice_task": "用 tree 命令导出仓库结构(排除 third_party),为 wilddet3d/ 下每个子目录写一句话职责说明,并标注哪三个文件分别定义了模型主体、损失函数和推理入口。",
+          "source_files": [
+            "wilddet3d/__init__.py",
+            "configs/base/model.py",
+            "configs/training/stage1_omni3d.py",
+            "docs/TRAINING.md",
+            "docs/INFERENCE.md"
+          ],
+          "title": "仓库结构与代码地图",
+          "topic": "带读者通读仓库目录:wilddet3d 核心包(model/head/depth/loss/ops/data/eval/vis)、configs 的 vis4d 配置、scripts 数据准备与基准脚本、demo 应用示例与 docs 文档,建立后续学习用的代码地图。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l2"
+          ],
+          "filename": "u1-l4-first-inference.md",
+          "id": "u1-l4",
+          "learning_goals": [
+            "会用 build_model(checkpoint=..., skip_pretrained=True) 构建模型",
+            "会用 preprocess(image, intrinsics) 并理解返回 dict 的每个键",
+            "能调用 model(...) 并解析 boxes/boxes3d/scores/scores_2d/scores_3d/class_ids/depth_maps 七元组"
+          ],
+          "level": "beginner",
+          "minimal_modules": [
+            "build_model 函数",
+            "preprocess 函数",
+            "WildDet3DPredictor.forward 的调用方式",
+            "README.md 的 Inference 示例"
+          ],
+          "order": 4,
+          "practice_task": "找一张街景照片,按 README 的 Inference 示例用 text prompt(如 [\"car\", \"person\", \"bicycle\"])完成一次推理;打印各输出的形状与数值范围,并检查不传 intrinsics 时默认内参(focal=max(H,W),主点居中)是如何在 preprocess 中构造的。",
+          "source_files": [
+            "README.md",
+            "docs/INFERENCE.md",
+            "wilddet3d/inference.py",
+            "wilddet3d/preprocessing.py",
+            "wilddet3d/__init__.py"
+          ],
+          "title": "第一次 3D 检测推理",
+          "topic": "使用 build_model + preprocess + model() 三步走通第一次推理:加载 checkpoint、预处理图像与内参、用 text prompt 检测,并理解返回的七元组结果与可视化入口。"
+        }
+      ],
+      "order": 1,
+      "title": "单元一:走进 WildDet3D"
+    },
+    {
+      "id": "u2",
+      "level": "beginner",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l4"
+          ],
+          "filename": "u2-l1-preprocessing-pipeline.md",
+          "id": "u2-l1",
+          "learning_goals": [
+            "理解 IMAGE_SIZE=(1008,1008) 的固定输入与 center-pad 策略",
+            "掌握内参随 resize 的缩放规则与 padding 偏移量含义",
+            "理解可选 depth 参数如何经同一管线变成 depth_gt 张量"
+          ],
+          "level": "beginner",
+          "minimal_modules": [
+            "preprocess 函数",
+            "GenResizeParameters 与 ResizeIntrinsics",
+            "CenterPadImages / CenterPadIntrinsics / CenterPadDepthMaps"
+          ],
+          "order": 1,
+          "practice_task": "写脚本对 640x480 图像调用 preprocess,打印 input_hw、padding、原始与变换后的内参;再传入一张随机深度图,验证 depth_gt 形状为 (1,1,1008,1008),并目视确认图像内容位于中心、四周为填充。",
+          "source_files": [
+            "wilddet3d/preprocessing.py",
+            "wilddet3d/data/transforms/resize.py",
+            "wilddet3d/data/transforms/pad.py",
+            "configs/base/transforms.py"
+          ],
+          "title": "预处理流水线:resize、归一化与中心填充",
+          "topic": "精读 preprocessing.py:模型为何固定 1008x1008 输入,GenResizeParameters/ResizeImages/ResizeIntrinsics/CenterPad 的执行顺序,深度图如何走同一条变换,以及 padding 元数据如何用于坐标还原。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l4"
+          ],
+          "filename": "u2-l2-predictor-prompt-modes.md",
+          "id": "u2-l2",
+          "learning_goals": [
+            "理解用户原始坐标到 input_hw(含 padding)坐标空间的变换",
+            "掌握 5 种 prompt 模式与 prompt_text 参数的语义",
+            "理解 geometric 模式下 top-10 IoU 候选再按分数取唯一的后处理逻辑"
+          ],
+          "level": "beginner",
+          "minimal_modules": [
+            "WildDet3DPredictor.forward",
+            "_create_text_batch / _create_box_batch / _create_point_batch",
+            "geometric 模式后处理分支"
+          ],
+          "order": 2,
+          "practice_task": "对同一张图的同一个 2D 框分别用 visual 与 geometric 模式推理,对比返回的检测数量;再把 prompt_text 改为 \"visual: car\" 与 \"geometric: car\",观察类别约束带来的差异,用表格记录三种调用的输出差异。",
+          "source_files": [
+            "wilddet3d/inference.py",
+            "docs/INFERENCE.md",
+            "wilddet3d/data_types.py"
+          ],
+          "title": "WildDet3DPredictor 与五种提示模式",
+          "topic": "精读 inference.py 中 WildDet3DPredictor 的 forward:text/box/point 三种提示如何被转换成 WildDet3DInput,geometric 与 visual 模式的 one-to-one/one-to-many 差异如何体现在后处理(如 top-10 IoU 再 argmax)。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l2"
+          ],
+          "filename": "u2-l3-output-and-visualization.md",
+          "id": "u2-l3",
+          "learning_goals": [
+            "说出 Det3DOut 每个字段的形状与含义",
+            "理解 boxes3d 的 [center_3d(3), dims(3), quat(4)] 表示",
+            "会用 draw_3d_boxes 绘制带 2D/3D 分数与类名的 3D 框"
+          ],
+          "level": "beginner",
+          "minimal_modules": [
+            "Det3DOut",
+            "draw_3d_boxes",
+            "DepthVisualizer(选读)"
+          ],
+          "order": 3,
+          "practice_task": "对一次推理结果写脚本打印每个字段的 shape/dtype,并检查 boxes3d 每行 10 个数值的物理含义;用 draw_3d_boxes(带 scores_2d/scores_3d 与类名)保存可视化图,再开启 draw_prompt 与 draw_predicted_2d_boxes 两个调试开关对比效果。",
+          "source_files": [
+            "wilddet3d/data_types.py",
+            "wilddet3d/vis/visualize.py",
+            "wilddet3d/inference.py",
+            "wilddet3d/vis/image/depth_visualizer.py"
+          ],
+          "title": "输出结构与 3D 框可视化",
+          "topic": "解析 Det3DOut 的每个字段(boxes、boxes3d、scores、scores_2d/scores_3d、class_ids、depth_maps),说明 boxes3d 的 10 维格式(center_3d + dims + quaternion),并学习用 draw_3d_boxes 做可视化与调试。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l2"
+          ],
+          "filename": "u2-l4-inference-optimization.md",
+          "id": "u2-l4",
+          "learning_goals": [
+            "理解 _AutocastWrapper 与 optimize_for_inference 的参数",
+            "知道各 compile_mode 的速度/编译时间权衡与推荐默认值",
+            "理解动态形状(NMS 输出数、canonical rotation 掩码)导致 CUDA graph 模式不可用的原因"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "optimize_for_inference",
+            "_AutocastWrapper",
+            "scripts/benchmark_inference.py 的计时逻辑"
+          ],
+          "order": 4,
+          "practice_task": "在有 GPU 的机器上运行 scripts/benchmark_inference.py,对比 fp32、bf16 autocast、bf16+compile 的中位延迟;若无 GPU,则阅读 benchmark 脚本与 optimize.py,写一个小实验用 torch.compile 包装任意子模块,并解释 suppress_errors 与 cache_size_limit 两个配置的作用。",
+          "source_files": [
+            "wilddet3d/optimize.py",
+            "scripts/benchmark_inference.py",
+            "README.md"
+          ],
+          "title": "推理加速:BF16 autocast 与 torch.compile",
+          "topic": "学习 optimize.py:autocast 包装器的实现、torch.compile 的模式选择、为什么 reduce-overhead 等 CUDA graph 模式因动态形状不可用,以及 benchmark_inference.py 的测量方法与官方延迟数据。"
+        }
+      ],
+      "order": 2,
+      "title": "单元二:推理链路精读"
+    },
+    {
+      "id": "u3",
+      "level": "intermediate",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [
+            "u1-l3",
+            "u1-l4"
+          ],
+          "filename": "u3-l1-model-architecture.md",
+          "id": "u3-l1",
+          "learning_goals": [
+            "理解 Image+Prompts → SAM3 → 3D Head → pred_boxes_3d 的整体数据流",
+            "说出 WildDet3D.__init__ 各注入组件的作用与默认创建规则",
+            "理解 use_camera_prompt 由几何后端 is_ray_aware 推导的逻辑"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "WildDet3D.__init__",
+            "configs/base/model.py 的 get_wilddet3d_cfg",
+            "model.py 顶部的架构 ASCII 图与设计决策注释"
+          ],
+          "order": 1,
+          "practice_task": "阅读 model.py 顶部的架构图与设计决策注释,手绘一张组件连接图,标注每个组件来自哪个模块、由谁负责创建默认实例,并解释 depth_latent_dim 与 use_camera_prompt 是如何从几何后端传导到 3D 头的。",
+          "source_files": [
+            "wilddet3d/model.py",
+            "configs/base/model.py",
+            "wilddet3d/head/__init__.py",
+            "wilddet3d/depth/__init__.py"
+          ],
+          "title": "WildDet3D 总体架构",
+          "topic": "从 model.py 的架构注释与 __init__ 出发,理解 SAM3(ViT+SimpleFPN+Geometry Encoder+Transformer Decoder)+ 几何后端 + 3D 头 + 早融合的组合方式,以及各组件如何通过配置注入。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u3-l1"
+          ],
+          "filename": "u3-l2-data-contracts.md",
+          "id": "u3-l2",
+          "learning_goals": [
+            "理解 per-prompt batching:一张图可展开出多个 prompt,decoder 的批维度是 N_prompts",
+            "掌握主要张量的形状约定与归一化坐标格式差异",
+            "理解 query_types 五种取值与 is_exhaustive 对正负损失的意义"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "WildDet3DInput",
+            "WildDet3DOut(O2O 与 O2M 双路输出)",
+            "Det3DOut",
+            "_KEY_ALIASES 兼容层"
+          ],
+          "order": 2,
+          "practice_task": "写代码手工构造一个 WildDet3DInput(2 张图、第 1 张 2 个类别、第 2 张 1 个类别),验证 num_images=2 而 num_prompts=3;再用 _KEY_ALIASES 中的键(如 boxes2d、prompt_boxes)做 dict 式访问,观察别名映射行为并解释这个兼容层为谁服务。",
+          "source_files": [
+            "wilddet3d/data_types.py",
+            "wilddet3d/model.py"
+          ],
+          "title": "核心数据契约:WildDet3DInput 与 WildDet3DOut",
+          "topic": "精读 data_types.py:per-prompt batch 设计(images 按 B_images、decoder 按 N_prompts 展开)、img_ids/text_ids 的作用、坐标约定(geo_boxes 归一化 cxcywh、gt_boxes2d 归一化 xyxy)与 WildDet3DOut 的 O2O/O2M 双路输出。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u3-l2",
+            "u2-l1"
+          ],
+          "filename": "u3-l3-forward-pass.md",
+          "id": "u3-l3",
+          "learning_goals": [
+            "理解双 CUDA stream 并行执行 backbone 与深度估计的动机与同步方式",
+            "掌握 aux_outputs 的收集方式与深监督设计",
+            "理解 ImageNet→SAM3 归一化转换与空 batch 的 DDP dummy 输出等工程细节"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "WildDet3D.forward",
+            "_convert_imagenet_to_sam3_norm",
+            "深监督 all_layers_queries 收集逻辑",
+            "wilddet3d/ops/profiler.py 打点工具"
+          ],
+          "order": 3,
+          "practice_task": "在 forward 的各阶段(backbone、geometry_backend、early fusion、sam3_grounding、3d_head、forward_test)前后用 wilddet3d.ops.profiler 的 profile_start/profile_stop 打点,跑一次小推理并记录每阶段的输出张量形状与耗时。",
+          "source_files": [
+            "wilddet3d/model.py",
+            "wilddet3d/ops/profiler.py"
+          ],
+          "title": "forward 主流程精读",
+          "topic": "逐段阅读 WildDet3D.forward:backbone 与几何后端的 CUDA stream 并行、early depth fusion 的插入点、SAM3 forward_grounding 的调用、3D 头的深监督(收集各 decoder 层 queries)与 O2M 分支。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u3-l3"
+          ],
+          "filename": "u3-l4-test-postprocessing.md",
+          "id": "u3-l4",
+          "learning_goals": [
+            "理解 scores_2d、scores_3d 与 presence 的组合公式",
+            "掌握 NMS 的类别内与类别无关两种模式及阈值含义",
+            "会用 SAM3_NMS/SAM3_SCORE_THRESH/WILDDET3D_CONF_WEIGHT 环境变量做后处理 A/B 实验"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "WildDet3D._forward_test",
+            "RoI2Det3D.__call__",
+            "WildDet3DPredictor 的 score_threshold 与 score_3d_threshold"
+          ],
+          "order": 4,
+          "practice_task": "对同一张图分别设置 SAM3_NMS=0/1、SAM3_SCORE_THRESH=0.3/0.0、WILDDET3D_CONF_WEIGHT=0.0/0.5,记录检测结果数量与分数分布的变化,并用一句话总结每个开关的作用。",
+          "source_files": [
+            "wilddet3d/model.py",
+            "wilddet3d/head/head_3d.py",
+            "wilddet3d/inference.py"
+          ],
+          "title": "推理后处理:分数融合、presence 与 NMS",
+          "topic": "精读 _forward_test 与 RoI2Det3D:2D/3D 置信度如何按 eval_3d_conf_weight 融合、presence score 如何压制不存在的类别、NMS 与阈值如何受配置和环境变量控制。"
+        }
+      ],
+      "order": 3,
+      "title": "单元三:模型架构与主链路"
+    },
+    {
+      "id": "u4",
+      "level": "intermediate",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [
+            "u3-l2"
+          ],
+          "filename": "u4-l1-rays-and-intrinsics.md",
+          "id": "u4-l1",
+          "learning_goals": [
+            "理解 generate_rays 的数学:内参逆作用于齐次像素坐标得到方向",
+            "掌握 theta/phi 角度参数化与 81 维 SH 特征的来源",
+            "理解 Det3DHead.get_camera_embeddings 如何下采样并编码射线"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "generate_rays",
+            "rsh_cart_8",
+            "Det3DHead.get_camera_embeddings"
+          ],
+          "order": 1,
+          "practice_task": "给定 fx=fy=500、主点在中心的 K,对 64x64 网格调用 generate_rays,输出并可视化 theta/phi 角图;再取一个射线方向用 rsh_cart_8 编码,验证输出维度为 81,并解释 81=1+3+5+...+17 的求和来源。",
+          "source_files": [
+            "wilddet3d/ops/ray.py",
+            "wilddet3d/head/head_3d.py",
+            "wilddet3d/preprocessing.py"
+          ],
+          "title": "相机内参与射线编码",
+          "topic": "学习 ops/ray.py:如何从内参生成逐像素射线方向、theta/phi 角度参数化,以及球面谐波 rsh_cart_8 如何把射线变成 81 维 camera prompt 特征供 3D 头使用。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u4-l1"
+          ],
+          "filename": "u4-l2-box-coder.md",
+          "id": "u4-l2",
+          "learning_goals": [
+            "理解 12 维回归目标每一维的含义与 center_scale/depth_scale/dim_scale",
+            "掌握 encode/decode 的往返:delta_center 相对 GT 2D 框中心、log 空间深度与尺寸",
+            "理解 boxes3d_weights 对无效深度/尺寸元素的屏蔽作用"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "Det3DCoder.encode",
+            "Det3DCoder.decode",
+            "matrix_to_rotation_6d / rotation_6d_to_matrix"
+          ],
+          "order": 2,
+          "practice_task": "构造 3 个不同尺寸/朝向的 3D 框和一个内参,调用 encode 得到 12 维目标与权重,再对同一 2D 框 decode 还原;比较往返误差,并解释为什么 encode 必须使用 GT 2D 框(而非预测框)作为 delta 基准。",
+          "source_files": [
+            "wilddet3d/head/coder_3d.py",
+            "wilddet3d/ops/rotation.py",
+            "wilddet3d/head/head_3d.py"
+          ],
+          "title": "Det3DCoder:3D 框的编码与解码",
+          "topic": "精读 coder_3d.py:训练目标为何是 [delta_center(2), log_depth(1), log_dims(3), rot_6d(6)] 共 12 维;encode 以 GT 2D 框中心与 3D 投影中心之差为 delta,decode 如何经 unproject 还原 3D 中心。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u4-l2"
+          ],
+          "filename": "u4-l3-rotation-canonicalization.md",
+          "id": "u4-l3",
+          "learning_goals": [
+            "理解 OBB 的 Ry(90)/Ry(180) 旋转歧义来源",
+            "掌握 canonical 两步规范化:强制 W<=L 与 yaw 折叠到 [0, pi)",
+            "理解 canonical_rotation=True 在 stage1 训练与 ODS_Canonical 指标中的作用"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "_normalize_canonical",
+            "_normalize_rotation_half",
+            "eval 侧的 _canonicalize_rotation_np"
+          ],
+          "order": 3,
+          "practice_task": "写一个测试:对同一物理框生成 4 种等价表示(W/L 互换 × yaw 平移 180 度),全部过 _normalize_canonical,断言输出完全一致;再解释如果训练用 canonical 而评估不用(或反之)会对指标造成什么影响。",
+          "source_files": [
+            "wilddet3d/head/coder_3d.py",
+            "wilddet3d/ops/rotation.py",
+            "wilddet3d/eval/detect3d.py"
+          ],
+          "title": "旋转歧义与规范化(canonical rotation)",
+          "topic": "讲解 OBB 的 4 重 Ry 旋转歧义:W>L 时交换宽长并旋转 90 度、yaw 折叠到 [0, pi);对照 coder_3d.py 的 _normalize_canonical 与 eval/detect3d.py 的 _canonicalize_rotation_np,理解训练目标与评估指标的一致性。"
+        }
+      ],
+      "order": 4,
+      "title": "单元四:3D 几何基础"
+    },
+    {
+      "id": "u5",
+      "level": "intermediate",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [
+            "u3-l3",
+            "u4-l2"
+          ],
+          "filename": "u5-l1-det3d-head.md",
+          "id": "u5-l1",
+          "learning_goals": [
+            "理解 get_clones 深监督结构:num_pred_layer = decoder 层数 + 1",
+            "掌握 use_camera_prompt 与 use_depth_prompt 两个开关的消融意义",
+            "理解 3D 置信度分支输出 1 维 logit 的用途"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "Det3DHead.__init__ 与各分支工厂方法",
+            "Det3DHead.forward 的层堆叠输入 (L,N,S,C)",
+            "get_clones(vis4d)"
+          ],
+          "order": 1,
+          "practice_task": "实例化一个 Det3DHead(embed_dims=256),打印 reg_branches/conf_branches/prompt_depth 等各分支参数量;再喂入 (L=7,N=2,S=100,C=256) 的随机 hidden_states 与随机 ray/depth embeddings,验证输出形状为 (7,2,100,12) 与 (7,2,100,1)。",
+          "source_files": [
+            "wilddet3d/head/head_3d.py",
+            "wilddet3d/model.py",
+            "wilddet3d/ops/mlp.py"
+          ],
+          "title": "Det3DHead 结构与深监督",
+          "topic": "精读 head_3d.py:每个 decoder 层克隆一套 reg_branch/conf_branch/camera-prompt/depth-prompt 分支的深监督设计,输入 hidden_states (L,N,S,C) 的层堆叠方式,以及 conf 分支输出 3D 置信度的用途。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u3-l3"
+          ],
+          "filename": "u5-l2-geometry-backend-interface.md",
+          "id": "u5-l2",
+          "learning_goals": [
+            "掌握几何后端统一接口与输出字典契约",
+            "理解 is_ray_aware 与 3D 头 use_camera_prompt 的联动",
+            "理解 detach_depth_latents 对 3D 头→深度头梯度流的影响"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "GeometryBackendBase",
+            "GeometryBackendOutput",
+            "forward_train / forward_test 分发逻辑"
+          ],
+          "order": 2,
+          "practice_task": "实现一个 MockBackend(GeometryBackendBase 子类):forward 返回随机 depth_latents [B,N,128] 与空 losses、合适的 ray 参数;替换 WildDet3D 的 geometry_backend 跑一次 forward,确认 3D 头能正常消费该 mock 输出,并说明 detach 与否对反传的影响。",
+          "source_files": [
+            "wilddet3d/depth/base.py",
+            "wilddet3d/depth/__init__.py",
+            "wilddet3d/model.py"
+          ],
+          "title": "GeometryBackendBase 接口契约",
+          "topic": "精读 depth/base.py:GeometryBackendOutput 的字段契约(depth_map/depth_latents/K_pred/ray_intrinsics/aux/losses)、is_ray_aware 标志如何决定 3D 头是否需要 camera prompt、detach_depth_latents 的梯度隔离作用。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u5-l2"
+          ],
+          "filename": "u5-l3-lingbot-depth-backend.md",
+          "id": "u5-l3",
+          "learning_goals": [
+            "理解 MDMModel 的分解方式与 depth_latents 的来源(neck level 1、池化到 encoder 网格)",
+            "掌握 monocular/masked/copy-through 三种深度输入模式及概率配置",
+            "理解 K 预测、ray-based camera loss 与 SILog 等深度损失的组织方式"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "LingbotDepthBackend.__init__ 与 MDMModel 分解",
+            "backproject_depth_to_points",
+            "训练时逐样本混合深度输入的采样逻辑",
+            "SILogLoss"
+          ],
+          "order": 3,
+          "practice_task": "找到 lingbot_backend.py 中为每个样本采样深度输入模式的代码,写一个循环把 monocular_prob 从 0.7 改为 1.0 与 0.5,统计 100 个样本中三种模式的出现频率,验证与配置一致;并解释推理时为何总是零深度(单目)输入。",
+          "source_files": [
+            "wilddet3d/depth/lingbot_backend.py",
+            "wilddet3d/loss/silog_loss.py",
+            "configs/base/model.py"
+          ],
+          "title": "LingBot-Depth 后端内部",
+          "topic": "精读 lingbot_backend.py:如何把预训练 MDMModel 拆成 encoder/neck/depth_head 并从 neck 第 1 层取 256 维特征作 depth_latents;训练时 70% 单目/20% patch 掩码/10% 完整深度的混合输入策略;cls_token+MLP 预测内参 K。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u5-l3"
+          ],
+          "filename": "u5-l4-early-depth-fusion.md",
+          "id": "u5-l4",
+          "learning_goals": [
+            "对比两种融合结构的数学形式(concat-add vs depth-only projection)",
+            "理解 zero_init 对训练稳定性的意义(初始等价于恒等)",
+            "掌握融合插入点:backbone_fpn 在 SAM3 encoder 之前被替换"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "EarlyDepthFusionUniDepthV2",
+            "EarlyDepthFusionLingbot",
+            "model.py 中 Step 2.5 的融合调用"
+          ],
+          "order": 4,
+          "practice_task": "实例化 EarlyDepthFusionLingbot(zero_init=True),断言对任意输入融合 delta 为 0、输出等于输入;再以 zero_init=False 重复实验观察差值;解释该设计如何保证加载预训练 SAM3 后的前几步不破坏原有 2D 检测能力。",
+          "source_files": [
+            "wilddet3d/depth/depth_fusion.py",
+            "wilddet3d/model.py",
+            "configs/base/model.py"
+          ],
+          "title": "Early Depth Fusion:深度特征的早融合",
+          "topic": "精读 depth_fusion.py 两个变体:UniDepthV2 的 concat-add 与 LingBot 的 ControlNet 式 LayerNorm+投影;zero_init 使融合初始为零、训练从恒等开始的设计,以及融合发生在 backbone 与 encoder 之间。"
+        }
+      ],
+      "order": 5,
+      "title": "单元五:3D 检测头与几何后端"
+    },
+    {
+      "id": "u6",
+      "level": "intermediate",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [
+            "u3-l1"
+          ],
+          "filename": "u6-l1-training-overview.md",
+          "id": "u6-l1",
+          "learning_goals": [
+            "理解 vis4d 的 class_config 与 ExperimentConfig 组装方式",
+            "说出三个训练阶段的数据、起点与关键设置差异(canonical_rotation、collator 模式、轮数)",
+            "会用 vis4d fit 启动训练并知道 --ckpt 如何传递上一阶段权重"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "stage1/2/3 的 get_config",
+            "get_wilddet3d_hyperparams_cfg",
+            "get_pl_cfg(训练器设置)"
+          ],
+          "order": 1,
+          "practice_task": "制作一张三阶段对照表:训练数据集与比例、backbone/encoder 冻结块数、collator 模式(5mode vs 5mode_mask_pt)、epoch 数、checkpoint 来源与输出目录,全部从三份 config 与 docs/TRAINING.md 中找到依据并标注出处行。",
+          "source_files": [
+            "configs/training/stage1_omni3d.py",
+            "configs/training/stage2_alldata.py",
+            "configs/training/stage3_mix_box_point_text_ft.py",
+            "configs/base/pl.py",
+            "docs/TRAINING.md"
+          ],
+          "title": "vis4d 配置系统与三阶段训练总览",
+          "topic": "学习 configs/ 的组织方式:configs/base 下 model/data/loss/optim/callback/connector 的可复用配置函数,training 三份 config 如何组装它们;对照 docs/TRAINING.md 理解三阶段(Omni3D canonical → 全数据 → 高质量混合提示)的动机。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u3-l2",
+            "u6-l1"
+          ],
+          "filename": "u6-l2-collator-prompt-sampling.md",
+          "id": "u6-l2",
+          "learning_goals": [
+            "理解 per-category prompt 展开与 max_prompts_per_image 截断",
+            "掌握 text_only_prob/use_label_prob/box_noise_tiers/point_mode_prob 等采样参数",
+            "理解 query_types 0-4 与 is_exhaustive 的语义及其对负损失的影响"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "WildDet3DCollator.__call__",
+            "sample_points_from_mask 与 sample_points_without_mask",
+            "noise_box",
+            "model.py 的 _get_is_exhaustive"
+          ],
+          "order": 2,
+          "practice_task": "构造含 2 张图、每图 3 个带类别 GT 框的 fake batch,分别用 configs/base/data.py 的 wilddet3d_5mode_collate_fn 与 wilddet3d_5mode_mask_pt_collate_fn 走一遍,打印 WildDet3DInput 的 img_ids/unique_texts/query_types/num_gts,并解释两种 collator 的差异。",
+          "source_files": [
+            "wilddet3d/connector.py",
+            "configs/base/data.py",
+            "wilddet3d/model.py"
+          ],
+          "title": "WildDet3DCollator:提示生成与 5-mode 训练",
+          "topic": "精读 connector.py 的 WildDet3DCollator:每类别展开为 prompt、Branch1(TEXT/VISUAL/VISUAL+LABEL,走 O2M)与 Branch2(GEOMETRY/GEOMETRY+LABEL,走 O2O)的采样概率、box 噪声 tiers、mask 采样点提示、oracle_eval 与负样本查询。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u6-l2"
+          ],
+          "filename": "u6-l3-datasets-and-sampler.md",
+          "id": "u6-l3",
+          "learning_goals": [
+            "理解 COCO3D 格式(转成 Omni3D COCO3D json)如何被 Dataset 加载",
+            "掌握 DatasetRatioSampler 的两种比例指定方式与 epoch_dataset_idx 语义",
+            "了解 docs/TRAINING_DATA.md 的数据准备入口与目录约定"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "DatasetRatioSampler",
+            "COCO3DDataset",
+            "InTheWild3DDataset",
+            "configs/base/dataset/omni3d.py"
+          ],
+          "order": 3,
+          "practice_task": "用 DatasetRatioSampler 对三个假想数据集(大小 1000/500/250)以 target_proportions=[0.5,0.3,0.2] 采样 2000 个索引,统计各数据集出现频率并验证近似等于目标比例;再推导 epoch_dataset_idx=0 时 num_samples 的计算公式。",
+          "source_files": [
+            "wilddet3d/data/samplers.py",
+            "wilddet3d/data/datasets/coco3d.py",
+            "wilddet3d/data/datasets/in_the_wild.py",
+            "configs/base/dataset/omni3d.py",
+            "docs/TRAINING_DATA.md"
+          ],
+          "title": "多数据集组织与比例采样",
+          "topic": "学习数据层:COCO3D/Omni3D/InTheWild 等数据集类的输出契约、HDF5Backend 与 FileBackend 两种读取方式、DatasetRatioSampler 如何用 target_proportions 控制各数据集采样占比(Stage2 的 80/3/2/1/1/6/5/2)。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u5-l1",
+            "u6-l2"
+          ],
+          "filename": "u6-l4-loss-functions.md",
+          "id": "u6-l4",
+          "learning_goals": [
+            "画出 2D/3D/几何三类损失的组合树与三个全局 scale",
+            "理解 O2O 与 O2M 双匹配损失及 o2m_loss_clip 的防梯度爆炸设计",
+            "理解 3D 置信度正样本 soft target(iou_3d+depth 加权)与负样本推零的不对称设计"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "WildDet3DLossConfig",
+            "WildDet3DLoss",
+            "GeomLossAggregator",
+            "get_wilddet3d_loss_cfg"
+          ],
+          "order": 4,
+          "practice_task": "对照 configs/base/loss.py 与 WildDet3DLossConfig 写出完整损失公式(含权重);标注哪些损失沿用 SAM3 原始设置(cls=20、bbox=5、giou=2、presence=20)、哪些是 WildDet3D 新增(3D 回归、3D conf、geom),并解释 loss_geom_scale 设为 10 的动机。",
+          "source_files": [
+            "wilddet3d/loss/wilddet3d_loss.py",
+            "wilddet3d/loss/det2d_loss.py",
+            "wilddet3d/loss/det3d_loss.py",
+            "wilddet3d/loss/geom_loss_aggregator.py",
+            "configs/base/loss.py"
+          ],
+          "title": "损失函数全景",
+          "topic": "精读 loss 体系:WildDet3DLoss 复用 SAM3 的 IABCEMdetr 2D 分类损失与 L1+GIoU,叠加 3D 的 delta/depth/dim/rot 回归;O2M 损失与 clip、presence 损失、3D 置信度 quality target、ignore box 负损失抑制,以及 GeomLossAggregator 聚合深度后端损失。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u6-l1"
+          ],
+          "filename": "u6-l5-optimizer-and-freezing.md",
+          "id": "u6-l5",
+          "learning_goals": [
+            "理解用 lr param_groups 而非仅 requires_grad 控制训练速度的策略",
+            "掌握 SAM3 ViT 32 块冻结 28 块、LingBot 24 块冻结 21 块的实现方式",
+            "理解 on_load_checkpoint 的 is_resume 判定、epoch/optimizer 重置与 Fp32LayerNorm 升级"
+          ],
+          "level": "intermediate",
+          "minimal_modules": [
+            "get_wilddet3d_optim_cfg(param_groups)",
+            "model.py 的 backbone 冻结代码",
+            "on_load_checkpoint",
+            "Fp32LayerNorm 与 _upgrade_layernorms_to_fp32"
+          ],
+          "order": 5,
+          "practice_task": "构建一个 WildDet3D(可用小 hidden_dim)并设置 backbone_freeze_blocks=30,统计 sam3.backbone 中 requires_grad=False 的参数占比;再模拟调用 on_load_checkpoint 传入一个只含 3D 头权重的假 checkpoint,观察并记录\"首次微调\"分支打印的行为。",
+          "source_files": [
+            "configs/base/optim.py",
+            "configs/base/callback.py",
+            "wilddet3d/model.py",
+            "configs/base/model.py",
+            "docs/TRAINING.md"
+          ],
+          "title": "优化器、冻结策略与检查点加载",
+          "topic": "学习训练控制面:configs/base/optim.py 的参数组(预训练部分 0.1x lr、freeze_backbone/freeze_all_pretrained)、model.py 中按块冻结 backbone/encoder、on_load_checkpoint 如何区分恢复训练与首次微调并重置训练状态,以及 Fp32LayerNorm 的数值稳定性处理。"
+        }
+      ],
+      "order": 6,
+      "title": "单元六:训练体系"
+    },
+    {
+      "id": "u7",
+      "level": "advanced",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [
+            "u6-l1"
+          ],
+          "filename": "u7-l1-eval-pipeline.md",
+          "id": "u7-l1",
+          "learning_goals": [
+            "会用 vis4d test 跑通一种评估配置(PYTHONPATH 与 --ckpt 用法)",
+            "理解 4 种模式与数据准备(annotations 目录)的对应关系",
+            "理解 box_prompt oracle 模式测的是 3D 回归质量而非检测能力"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "configs/eval/in_the_wild/text.py",
+            "get_in_the_wild_eval_callbacks",
+            "docs/EVALUATION.md 的 Quick Start 与指标表"
+          ],
+          "order": 1,
+          "practice_task": "选定一个基准(如 in_the_wild),对比 text.py 与 box_prompt_with_depth.py 两份配置的 diff,列出所有差异点(数据集、oracle、depth、evaluator 参数);在下载好数据后按 README 命令跑通 text 模式,记录输出的指标名称。",
+          "source_files": [
+            "configs/eval/in_the_wild/text.py",
+            "configs/eval/omni3d/text.py",
+            "configs/base/callback.py",
+            "docs/EVALUATION.md",
+            "README.md"
+          ],
+          "title": "评估流程与四种模式配置",
+          "topic": "学习 vis4d test 的评估组织方式:configs/eval 下各基准(in_the_wild、stereo4d、omni3d、scannet、argoverse)× 4 模式(text/text_with_depth/box_prompt/box_prompt_with_depth)的组合、命令行用法与 callback 挂接 evaluator 的方式。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u7-l1",
+            "u4-l3"
+          ],
+          "filename": "u7-l2-detect3d-metrics.md",
+          "id": "u7-l2",
+          "learning_goals": [
+            "理解 AP 的两种匹配方式:3D IoU 阈值与中心距离匹配",
+            "掌握 ODS=(3·AP+(1-mATE)+(1-mASE)+(1-mAOE))/6 的构成",
+            "理解 AOE 的 canonical-rotation 约定与 _canonicalize_rotation_np 的一致性"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "Detect3DEvaluator",
+            "Detect3Deval",
+            "batch_box3d_iou / box3d_iou_single",
+            "_canonicalize_rotation_np"
+          ],
+          "order": 2,
+          "practice_task": "构造 5 个 GT 框与 5 个预测(其中 1 个中心错位、1 个尺寸偏大、1 个朝向旋转 90 度),用 batch_box3d_iou 计算逐对 IoU 并手工推导 AP;再计算这组匹配的 ATE/ASE/AOE,按 ODS 公式合成一个分数并解释 canonical AOE 为何更高。",
+          "source_files": [
+            "wilddet3d/eval/detect3d.py",
+            "wilddet3d/ops/iou_3d_safe.py",
+            "wilddet3d/ops/box3d.py",
+            "docs/EVALUATION.md"
+          ],
+          "title": "Detect3DEvaluator 与指标体系",
+          "topic": "精读 eval/detect3d.py:3D IoU AP 的计算路径、center-distance 匹配(eval_prox)、ATE/ASE/AOE 三种 TP 误差、AP_r/c/f 频率切分、ODS 公式与 canonical AOE,以及 iou_3d_safe.py 的纯 torch 3D IoU 实现。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u7-l2"
+          ],
+          "filename": "u7-l3-open-vocab-eval.md",
+          "id": "u7-l3",
+          "learning_goals": [
+            "理解 Base/Novel 划分的构造与报告方式",
+            "掌握 Omni3DEvaluator 对六个子数据集的 AP 分解",
+            "了解 APRel3D 的 2D-IoU 门控思想与 PostprocessCacheExporter 的用途"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "eval/open.py 的评估器",
+            "Omni3DEvaluator",
+            "PostprocessCacheExporter"
+          ],
+          "order": 3,
+          "practice_task": "阅读 eval/omni3d.py 中 omni3d_in/omni3d_out 两个类别集合,说明室内/室外类别的 Base/Novel 划分逻辑;为 PostprocessCacheExporter 设计一个使用场景(例如离线用更好的深度替换预测后再算指标),写出需要缓存的字段清单与目录布局。",
+          "source_files": [
+            "wilddet3d/eval/open.py",
+            "wilddet3d/eval/omni3d.py",
+            "wilddet3d/eval/postprocess_cache_export.py",
+            "docs/EVALUATION.md"
+          ],
+          "title": "开放词表评估与 Base/Novel 划分",
+          "topic": "学习 eval/open.py 与 eval/omni3d.py:开放词表 800+ 类别下的 Base/Novel 分组、Omni3D 六个子数据集的 AP 汇总、APRel3D(LabelAny3D 风格 2D IoU 门控)以及 PostprocessCacheExporter 导出深度/预测缓存用于离线后处理。"
+        }
+      ],
+      "order": 7,
+      "title": "单元七:评估与基准"
+    },
+    {
+      "id": "u8",
+      "level": "advanced",
+      "lectures": [
+        {
+          "action": "new",
+          "depends_on": [
+            "u6-l3"
+          ],
+          "filename": "u8-l1-data-prep-scripts.md",
+          "id": "u8-l1",
+          "learning_goals": [
+            "理解 COCO3D 目标格式的关键字段(boxes3d、K、depth maps)",
+            "掌握至少一个转换脚本的输入到输出映射",
+            "理解确定性帧抽取对复现 train/val split 的意义"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "convert_waymo_v2_to_omni3d.py 主流程",
+            "convert_ca1m_to_omni3d.py 主流程",
+            "extract_foundationpose.py 主流程",
+            "docs/TRAINING_DATA.md 的目录约定"
+          ],
+          "order": 1,
+          "practice_task": "选一个脚本(如 threeeed 转换)通读主流程,画出\"原始数据→中间结构→COCO3D json\"的字段映射表;再写一个 dry-run(喂 1 条假数据)验证脚本能产出合法 json 的 categories/images/annotations 结构。",
+          "source_files": [
+            "scripts/data_prep/waymo/convert_waymo_v2_to_omni3d.py",
+            "scripts/data_prep/ca1m/convert_ca1m_to_omni3d.py",
+            "scripts/data_prep/threeeed/convert_3eed_to_omni3d.py",
+            "scripts/data_prep/foundationpose/extract_foundationpose.py",
+            "docs/TRAINING_DATA.md"
+          ],
+          "title": "训练数据准备脚本",
+          "topic": "学习 scripts/data_prep 四套转换脚本(Waymo v2、CA-1M、3EED、FoundationPose)如何把异源数据统一转成 Omni3D COCO3D 格式与深度图,以及 docs/TRAINING_DATA.md 的 data/ 与 pretrained/ 目录约定。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u2-l2",
+            "u2-l3"
+          ],
+          "filename": "u8-l2-application-demos.md",
+          "id": "u8-l2",
+          "learning_goals": [
+            "理解零样本 3D 跟踪三阶段:外部掩码→逐帧 geometric prompt→Kalman/EMA 时序平滑",
+            "理解与 Boxer 管线 drop-in 集成的接口边界(CSV schema 与坐标变换)",
+            "掌握 Gradio demo 中 5 种 prompt 模式到 UI 交互的映射"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "demo/tracking/run_pipeline.py",
+            "demo/tracking/kalman_filter.py",
+            "demo/boxer/run_wilddet3d.py",
+            "demo/huggingface/app.py"
+          ],
+          "order": 2,
+          "practice_task": "用一段短视频加现成掩码(或手工构造 2 帧掩码 json 与类别 json)跑 demo/tracking/run_pipeline,检查输出 JSON 的 3D 轨迹字段;再阅读 run_wilddet3d.py,列出为保证 Boxer 兼容而保持不变的输出 CSV schema 字段。",
+          "source_files": [
+            "demo/tracking/run_pipeline.py",
+            "demo/tracking/kalman_filter.py",
+            "demo/boxer/run_wilddet3d.py",
+            "demo/huggingface/app.py",
+            "docs/DEMO.md"
+          ],
+          "title": "应用层集成:3D 跟踪、Boxer 与 Web Demo",
+          "topic": "学习三个应用如何复用推理接口:demo/tracking 用外部掩码框做 geometric prompt 加 Kalman/EMA 平滑实现零训练 3D 跟踪;demo/boxer 把 WildDet3D 作为 OWL+BoxerNet 的替代输出 Boxer 兼容 CSV;demo/huggingface 用 Gradio 包装 5 模式交互。"
+        },
+        {
+          "action": "new",
+          "depends_on": [
+            "u5-l2",
+            "u6-l2",
+            "u7-l2"
+          ],
+          "filename": "u8-l3-extension-points.md",
+          "id": "u8-l3",
+          "learning_goals": [
+            "能列出替换几何后端需要实现的全部接口与配置接入点",
+            "理解新增 prompt 模式需同时修改 collator、inference 包装与损失匹配三处",
+            "理解评估协议与训练目标(canonical rotation)必须同步演进的约束"
+          ],
+          "level": "advanced",
+          "minimal_modules": [
+            "GeometryBackendBase 抽象方法",
+            "WildDet3DCollator 采样参数面",
+            "get_wilddet3d_cfg 的装配分支",
+            "Detect3DEvaluator 的协议参数"
+          ],
+          "order": 3,
+          "practice_task": "选择一个方向完成实现:(a) 写一个 LiDAR/立体深度后端的 stub(实现 GeometryBackendBase 全部接口),接入 configs/base/model.py 的 geometry_backend_type 分支并跑通一次 forward 与反传,检查 detach_depth_latents 对梯度流的影响;或 (b) 给 WildDet3DCollator 增加一种新的提示变体并在小批量上验证 WildDet3DInput 字段正确;记录每一处必须改动的文件与理由。",
+          "source_files": [
+            "wilddet3d/depth/base.py",
+            "wilddet3d/connector.py",
+            "wilddet3d/model.py",
+            "configs/base/model.py",
+            "wilddet3d/eval/detect3d.py"
+          ],
+          "title": "二次开发:扩展点与实践",
+          "topic": "综合全书梳理可扩展点:实现新的 GeometryBackendBase 子类(不同深度/LiDAR 后端)、在 collator 中加入新 prompt 类型、调整 3D 头与损失结构、编写新 evaluator,并理解每个扩展分别要改动的文件与配置位置。"
+        }
+      ],
+      "order": 8,
+      "title": "单元八:生态集成与二次开发"
+    }
+  ]
+}
